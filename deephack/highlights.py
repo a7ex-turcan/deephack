@@ -335,9 +335,7 @@ def search(game: Played) -> list[Candidate]:
 def look(candidate: Candidate) -> Look:
     """The handle of the channel a video is on ("@NFL") and the day it was put up, from a look at the video
     by itself. A second or so."""
-    yt_dlp = ytdlp.module()
-    with yt_dlp.YoutubeDL(ytdlp.asking(skip_download=True, noplaylist=True)) as ydl:
-        info = ydl.extract_info(candidate.link, download=False, process=False) or {}
+    info = ytdlp.extract(candidate.link, process=False, skip_download=True, noplaylist=True)
     try:
         put_up = str(info.get("upload_date") or "")
         day = date(int(put_up[:4]), int(put_up[4:6]), int(put_up[6:8]))

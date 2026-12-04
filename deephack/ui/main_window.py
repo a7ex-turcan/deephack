@@ -444,10 +444,10 @@ class MainWindow(QMainWindow):
         self._runtime_title = _label("JavaScript for YouTube")
         ll.addWidget(self._runtime_title)
         ll.addWidget(_label("Links play without it today. yt-dlp says that will end: YouTube is closing the ways to its videos "
-                            "that need none of its JavaScript run. yt-dlp runs it in deno, or in Node 22 or later, when this "
-                            "PC has one, and a link then takes a second longer to start. deephack can fetch deno from PyPI "
-                            "(42 MB) and keep it for yt-dlp alone: a program from the net that deephack then runs.",
-                            "hint", wrap=True))
+                            "that need none of its JavaScript run. When a link will not open the old way, deephack has yt-dlp "
+                            "run that JavaScript, in deno or in Node 22 or later if this PC has one: a video then takes some "
+                            "seconds longer to start. deephack can fetch deno from PyPI (42 MB) and keep it for yt-dlp alone: "
+                            "a program from the net that deephack then runs.", "hint", wrap=True))
         self._runtime_button = QPushButton("Get deno")
         self._runtime_button.clicked.connect(lambda _=False: self._get_runtime())
         self._runtime_result = _label("", "hint", wrap=True)

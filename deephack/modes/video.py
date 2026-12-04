@@ -155,9 +155,7 @@ class LinkError(RuntimeError):
 
 def _ask(source: str, wanted: str) -> dict:
     """What yt-dlp finds out about a link."""
-    yt_dlp = ytdlp.module()                                  # a second to load: only when a link is played
-    with yt_dlp.YoutubeDL(ytdlp.asking(noplaylist=True, format=wanted)) as ydl:
-        return ydl.extract_info(source, download=False)
+    return ytdlp.extract(source, noplaylist=True, format=wanted)         # (yt-dlp takes a second to load: only now)
 
 
 def resolve(source: str, lines: int = 720, sound: bool = False) -> tuple[str, dict, str, str | None]:
@@ -181,6 +179,7 @@ def resolve(source: str, lines: int = 720, sound: bool = False) -> tuple[str, di
             raise LinkError(brief(again)) from again
     if info.get("entries"):                                  # a playlist after all: its first video
         info = next(iter(info["entries"]))
+    ytdlp.wait_until_ready(info)                             # (an address that is opened too soon answers 403)
     parts = info.get("requested_formats") or [info]          # picture and sound apart, or one stream with both
     picture_part = next((part for part in parts if part.get("vcodec") not in (None, "none")), parts[0])
     sound_part = next((part for part in parts if part is not picture_part and part.get("acodec") not in (None, "none")), None)
@@ -194,7 +193,7 @@ class Kept:
     """`resolve` for a player, with what a link's addresses were found to be used again for some minutes.
 
     A player asks where its video is at every opening: a jump, the end of a pause, the video's end, the
-    screen coming back from another mode. Asking YouTube takes one to three seconds (the longer with its
+    screen coming back from another mode. Asking YouTube takes a second (and some more with its
     JavaScript run, ytdlp.py) and the answer is good for hours, so the same one is given again while it
     is young. `how()` is what else `resolve` is asked with (the lines, the sound): another answer for
     another `how`. A player calls `forget()` when a video would not open or broke off, since the address

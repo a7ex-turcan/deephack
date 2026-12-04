@@ -305,11 +305,10 @@ def rows_of(address: str, options: dict | None = None) -> list[list[float]]:
 def sound_of(link: str) -> Whole:
     """The sound of a video on the net, read in one go: yt-dlp says where its smallest sound stream is.
     Five or six seconds for a video of four minutes (a second to ask, the rest to read it)."""
-    yt_dlp = ytdlp.module()
-    with yt_dlp.YoutubeDL(ytdlp.asking(noplaylist=True, format="worstaudio/worst")) as ydl:
-        info = ydl.extract_info(link, download=False)
+    info = ytdlp.extract(link, noplaylist=True, format="worstaudio/worst")
     if info.get("entries"):
         info = next(iter(info["entries"]))
+    ytdlp.wait_until_ready(info)
     part = (info.get("requested_formats") or [info])[0]
     headers = "".join(f"{name}: {value}\r\n" for name, value in (part.get("http_headers") or info.get("http_headers") or {}).items())
     return Whole(rows_of(part["url"], {**NETWORK, "headers": headers}))

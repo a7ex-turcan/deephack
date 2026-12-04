@@ -263,7 +263,7 @@ def test_a_search_answered_without_the_channels_is_asked_again(monkeypatch):
 
 
 # ---------------------------------------------------------------- a JavaScript runtime for YouTube (issue #52)
-REAL_SAYS = ytdlp._says                 # (conftest puts one in its place that runs nothing)
+REAL_SAYS, REAL_HAS = ytdlp._says, ytdlp.has_runtime        # (conftest puts some in their places that run and find nothing)
 DENO_SAYS = "deno {} (stable, release, x86_64-pc-windows-msvc)\nv8 15.0.245.2-rusty\ntypescript 6.0.3\n"
 
 
@@ -306,12 +306,14 @@ def runs(monkeypatch):
     return says
 
 
-def test_yt_dlp_is_told_which_runtimes_it_may_use_and_where_to_keep_its_scripts(own):
-    asked = ytdlp.asking(noplaylist=True, format="best")
-    assert asked == {"quiet": True, "no_warnings": True, "compat_opts": ["no-certifi"], "noplaylist": True, "format": "best",
-                     "js_runtimes": {"deno": {}, "node": {}},                        # yt-dlp looks for them by their names
-                     "remote_components": ["ejs:github"],                            # its solver script, from its own project
+def test_yt_dlp_is_told_no_runtime_or_which_it_may_use_and_where_to_keep_its_scripts(own):
+    plain = ytdlp.asking(noplaylist=True, format="best")
+    assert plain == {"quiet": True, "no_warnings": True, "compat_opts": ["no-certifi"], "noplaylist": True, "format": "best",
+                     "js_runtimes": {},                                              # none: not a deno it would find, either
                      "cachedir": str(own / "settings" / "yt-dlp" / "cache")}
+    assert ytdlp.asking(True, noplaylist=True, format="best") == {
+        **plain, "js_runtimes": {"deno": {}, "node": {}},                            # yt-dlp looks for them by their names
+        "remote_components": ["ejs:github"]}                                         # its solver script, from its own project
     assert ytdlp.asking(quiet=False)["quiet"] is False                               # what a question says of its own counts
     assert ytdlp.deno() is None and not (own / "settings" / "yt-dlp").exists()       # asking writes nothing
 
@@ -326,7 +328,8 @@ def test_deno_is_fetched_checked_and_named_to_yt_dlp(own, monkeypatch, runs):
     assert sorted(p.name for p in folder.iterdir()) == ["LICENSE", "deno.exe"]       # the one program and its licence
     assert (folder / "deno.exe").read_bytes() == b"MZ a program"
     assert ytdlp.deno() == ("2.9.8", folder / "deno.exe") and ytdlp.runtime() == ("deno", "2.9.8", "deephack")
-    assert ytdlp.asking()["js_runtimes"] == {"deno": {"path": str(folder / "deno.exe")}, "node": {}}
+    assert ytdlp.asking(True)["js_runtimes"] == {"deno": {"path": str(folder / "deno.exe")}, "node": {}}
+    assert ytdlp.asking()["js_runtimes"] == {} and REAL_HAS()
 
     pypi.asked.clear()
     assert ytdlp.get_deno() == ("current", "2.9.8") and len(pypi.asked) == 1         # nothing newer: nothing fetched
@@ -388,8 +391,10 @@ def test_the_runtime_this_pc_has_is_named_and_one_too_old_is_said_to_be(own, mon
     on_path: dict[str, str] = {}
     monkeypatch.setattr(ytdlp.shutil, "which", lambda program: on_path.get(program))
     assert ytdlp.runtime() == ("", "", "")                                           # none at all
+    assert not REAL_HAS()
     on_path["node"], runs["node.exe"] = "C:/Program Files/nodejs/node.exe", "v20.11.1\n"
     assert ytdlp.runtime() == ("Node", "20.11.1", "old")                             # yt-dlp takes 22 and later
+    assert REAL_HAS()                                        # (there is one to try: whether it will do is yt-dlp's to find)
     runs["node.exe"] = "v22.12.0\n"
     assert ytdlp.runtime() == ("Node", "22.12.0", "pc")
     on_path["deno"], runs["deno.exe"] = "C:/Tools/deno.exe", DENO_SAYS.format("2.1.4")
@@ -403,27 +408,133 @@ def test_the_runtime_this_pc_has_is_named_and_one_too_old_is_said_to_be(own, mon
     assert REAL_SAYS(own / "no-such-program.exe") == ""
 
 
-def test_a_link_is_asked_for_with_the_runtimes_named_and_its_sound_in_two_channels(own, monkeypatch):
-    asked = []
+class YouTube:
+    """Stands in for yt-dlp where a link is asked for: `closed` says for which links the way without a
+    JavaScript runtime gives nothing, `gone` which links are not there at all."""
 
-    class YoutubeDL:
-        def __init__(self, options):
-            asked.append(options)
+    def __init__(self, closed=(), gone=(), answer=None):
+        self.closed, self.gone, self.asked = closed, gone, []
+        self.answer = answer or {"url": "https://stream/picture", "title": "A film", "vcodec": "avc1"}
+        outer = self
 
-        def __enter__(self):
-            return self
+        class YoutubeDL:
+            def __init__(self, options):
+                self.options = options
 
-        def __exit__(self, *a):
-            pass
+            def __enter__(self):
+                return self
 
-        def extract_info(self, source, download):
-            return {"url": "https://stream/picture", "title": "A film", "vcodec": "avc1"}
+            def __exit__(self, *a):
+                pass
 
-    monkeypatch.setattr(ytdlp, "module", lambda: type("yt", (), {"YoutubeDL": YoutubeDL}))
+            def extract_info(self, link, download, **how):
+                runtime = bool(self.options["js_runtimes"])
+                outer.asked.append((link, runtime, self.options, how))
+                if link in outer.gone or (not runtime and (outer.closed is True or link in outer.closed)):
+                    raise RuntimeError(f"ERROR: [youtube] {link[-3:]}: Requested format is not available")
+                return dict(outer.answer)
+
+        self.YoutubeDL = YoutubeDL
+
+    def ways(self) -> list[tuple[str, bool]]:
+        """(the last letters of the link, with the runtime) of every question so far; they are forgotten."""
+        ways = [(link[-3:], runtime) for link, runtime, _, _ in self.asked]
+        del self.asked[:]
+        return ways
+
+
+A, B, C, D, E = (f"https://www.youtube.com/watch?v={n}" for n in ("aaa", "bbb", "ccc", "ddd", "eee"))
+
+
+def test_a_link_is_asked_for_without_a_runtime_first_and_with_one_when_that_fails(own, monkeypatch):
+    now = [5000.0]
+    monkeypatch.setattr(ytdlp.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(ytdlp, "has_runtime", lambda: True)
+    yt = YouTube(closed=[B], gone=[C])
+    monkeypatch.setattr(ytdlp, "module", lambda: yt)
+    assert ytdlp.extract(A, noplaylist=True)["title"] == "A film" and yt.ways() == [("aaa", False)]       # as it always was
+    assert ytdlp.extract(B)["title"] == "A film" and yt.ways() == [("bbb", False), ("bbb", True)]
+    assert ytdlp.extract(B) and yt.ways() == [("bbb", True)]             # what needed it is asked for with it first ...
+    assert ytdlp.extract(A) and yt.ways() == [("aaa", False)]            # ... and no other link is
+    now[0] += ytdlp.RUNTIME_FIRST + 1
+    assert ytdlp.extract(B) and yt.ways() == [("bbb", False), ("bbb", True)]         # for an hour
+    with pytest.raises(RuntimeError, match="ccc"):                       # a video that is not there: both ways say so
+        ytdlp.extract(C)
+    assert yt.ways() == [("ccc", False), ("ccc", True)]
+
+    monkeypatch.setattr(ytdlp, "has_runtime", lambda: False)             # no deno and no Node: nothing to ask again with
+    now[0] += ytdlp.RUNTIME_FIRST + 1
+    with pytest.raises(RuntimeError, match="bbb"):
+        ytdlp.extract(B)
+    assert yt.ways() == [("bbb", False)]
+    monkeypatch.setattr(ytdlp, "has_runtime", lambda: True)
+    elsewhere = YouTube(closed=True)                                     # another site has no use for it
+    monkeypatch.setattr(ytdlp, "module", lambda: elsewhere)
+    with pytest.raises(RuntimeError):
+        ytdlp.extract("https://vimeo.com/123")
+    assert [runtime for _, runtime, _, _ in elsewhere.asked] == [False]
+    assert all(ytdlp.of_youtube(link) for link in (A, "youtu.be/abc", "https://music.youtube.com/watch?v=abc", "HTTPS://M.YOUTUBE.COM/x"))
+    assert not any(ytdlp.of_youtube(link) for link in ("https://vimeo.com/youtube.com/1", "https://notyoutube.com/x", "C:/Videos/youtube.com.mp4"))
+
+    asked = YouTube()                                                    # what the question says is passed on, both ways
+    monkeypatch.setattr(ytdlp, "module", lambda: asked)
+    ytdlp.extract(A, process=False, skip_download=True)
+    ytdlp.extract(A, format="best")
+    (_, _, first, how), (_, _, second, how_second) = asked.asked
+    assert how == {"process": False} and first["skip_download"] and first["compat_opts"] == ["no-certifi"] and first["js_runtimes"] == {}
+    assert how_second == {} and second["format"] == "best"
+
+
+def test_once_the_way_without_a_runtime_has_closed_every_link_is_asked_for_with_it(own, monkeypatch):
+    now = [5000.0]
+    monkeypatch.setattr(ytdlp.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(ytdlp, "has_runtime", lambda: True)
+    yt = YouTube(closed=[A, B, D, E])
+    monkeypatch.setattr(ytdlp, "module", lambda: yt)
+    for link in (A, B):
+        ytdlp.extract(link)
+    ytdlp.extract(C)                                                     # one that the old way still answers: not closed
+    for link in (D, E):
+        ytdlp.extract(link)
+    assert yt.ways() == [("aaa", False), ("aaa", True), ("bbb", False), ("bbb", True), ("ccc", False),
+                         ("ddd", False), ("ddd", True), ("eee", False), ("eee", True)]
+    yt.closed = True                                                     # the day yt-dlp speaks of
+    for link in (A, B, C):
+        ytdlp.extract(link)
+    assert yt.ways() == [("aaa", True), ("bbb", True), ("ccc", False), ("ccc", True)]        # C is the third in a row
+    for link in ("https://www.youtube.com/watch?v=fff", "https://www.youtube.com/watch?v=ggg"):
+        ytdlp.extract(link)
+    assert yt.ways() == [("fff", True), ("ggg", True)]                   # no question wasted on the old way any more
+    now[0] += ytdlp.RUNTIME_FIRST + 1
+    ytdlp.extract("https://www.youtube.com/watch?v=hhh")                 # ... for an hour: then it is tried again
+    assert yt.ways() == [("hhh", False), ("hhh", True)]
+
+
+def test_a_stream_is_not_opened_before_youtube_lets_it_be_read(own, monkeypatch):
+    now, slept = [1_796_000_000.25], []
+    monkeypatch.setattr(ytdlp.time, "time", lambda: now[0])
+    sleep = lambda seconds: slept.append(seconds)                        # noqa: E731
+    assert ytdlp.wait_until_ready({"url": "https://stream"}, sleep) == 0.0 and not slept           # nearly always
+    assert ytdlp.wait_until_ready({"url": "https://stream", "available_at": 1_795_999_990}, sleep) == 0.0 and not slept
+    # a video with an advertisement in front: its streams answer 403 until that would be over
+    picked = {"requested_formats": [{"url": "https://picture", "available_at": 1_796_000_005}, {"url": "https://sound"}]}
+    assert ytdlp.wait_until_ready(picked, sleep) == 5.75 and slept == [5.75]                       # (and a second: it is whole seconds)
+    assert ytdlp.wait_until_ready({"available_at": 1_796_009_999}, sleep) == ytdlp.MOST_WAIT        # not for ever
+
+    yt = YouTube(closed=True, answer={"url": "https://stream/picture", "title": "A film", "vcodec": "avc1", "available_at": 1_796_000_003})
+    monkeypatch.setattr(ytdlp, "module", lambda: yt)
+    monkeypatch.setattr(ytdlp, "has_runtime", lambda: True)
+    monkeypatch.setattr(ytdlp.time, "sleep", lambda seconds: slept.append(("resolve", seconds)))
+    assert video.resolve(A, 720)[0] == "https://stream/picture" and slept[-1] == ("resolve", 3.75)
+
+
+def test_a_link_is_asked_for_with_its_sound_in_two_channels(own, monkeypatch):
+    yt = YouTube()
+    monkeypatch.setattr(ytdlp, "module", lambda: yt)
     video.resolve("https://www.youtube.com/watch?v=abc", 720, sound=True)
     video.resolve("https://www.youtube.com/watch?v=abc", 480)
-    assert all(a["js_runtimes"] == {"deno": {}, "node": {}} and a["remote_components"] == ["ejs:github"] and a["quiet"] for a in asked)
-    with_sound, without = (a["format"] for a in asked)
+    assert all(options["js_runtimes"] == {} and options["quiet"] and options["noplaylist"] for _, _, options, _ in yt.asked)
+    with_sound, without = (options["format"] for _, _, options, _ in yt.asked)
     # two channels first: with a runtime YouTube's best sound is in six
     assert with_sound.startswith("bestvideo[height<=720][vcodec^=avc1]+bestaudio[audio_channels<=?2]/")
     assert "bestvideo[height<=720]+bestaudio/" in with_sound and with_sound.endswith("/best[height<=720]/best")

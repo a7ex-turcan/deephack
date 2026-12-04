@@ -29,16 +29,27 @@ scripts. Tried on 4 Dec 2026: with deno or Node, yt-dlp 2026.11.23 had a video f
 puzzle was not solved (YouTube's player had changed since) and the video came the old way, with nothing
 said. So a runtime is a second way in, as good as the yt-dlp next to it is new.
 
-- `asking()` is what every question to yt-dlp starts from. It names the runtimes yt-dlp may use
+The second way has a price besides its second. Its streams are not to be read at once where a video has
+an advertisement in front: for as long as that would play, their addresses answer 403 (yt-dlp's
+`available_at`; five seconds and more). The first version of this asked with the runtime whenever there
+was one, yt-dlp then picked those streams, and such a video never opened: asked, opened, 403, asked
+again. Found the same evening, with a video of two hours.
+
+- `extract()` is how a link is asked for. The way without JavaScript first, as it always was; when that
+  fails for a YouTube link and there is a runtime, once more with it. A link that needed the runtime is
+  asked for with it first for an hour, and every link is once three in a row needed it.
+- `wait_until_ready()` before a stream is opened: until it may be read.
+- `asking()` is what a question to yt-dlp starts from. With the runtime it names those yt-dlp may use
   (deephack's own deno if it has fetched one, a deno this PC has, a Node this PC has: yt-dlp looks for
-  them and takes what is new enough), lets yt-dlp fetch its solver script from its own project on GitHub
-  (checked there against the hash that yt-dlp carries for it), and gives it a folder in deephack's
-  settings to keep that script and what it has worked out of a player in.
+  them and takes what is new enough) and lets yt-dlp fetch its solver script from its own project on
+  GitHub (checked there against the hash that yt-dlp carries for it). Without, it names none, so that
+  a deno on the PC is not used either. Both ways it gives yt-dlp a folder in deephack's settings to
+  keep that script and what it has worked out of a player in.
 - **deno, when asked.** `get_deno()` behind the button in Settings: from PyPI, where deno's makers put it
   as a package of Python's and yt-dlp names it as the one to install (42 MB for Windows; MIT). Checked as
   yt-dlp is, by the size and SHA-256 that PyPI names, unpacked to the one program, and run once for its
   version before it is kept. deephack fetches none by itself: links play without it today.
-- With no runtime on the PC everything is as it was.
+- With no runtime on the PC everything is as it was, and with one as well for as long as the first way answers.
 
 Whose certificates yt-dlp trusts: the Windows stores', as before certifi came with deephack (deephack/net.py).
 With certifi installed yt-dlp would trust its list alone, and stop working behind an antivirus or a proxy
@@ -77,7 +88,12 @@ DENO_FOR = "-win_amd64.whl"                      # the package that has deno.exe
 RUNTIMES = (("deno", "deno", "deno", r"deno (\d+)\.(\d+)\.(\d+)", (2, 3, 0)),
             ("node", "Node", "node", r"v(\d+)\.(\d+)\.(\d+)", (22, 0, 0)))
 SAYS_WITHIN = 10.0                               # seconds a runtime may take to say its version
+RUNTIME_FIRST = HOUR                             # seconds a link that needed the runtime is asked for with it first (extract())
+IN_A_ROW = 3                                     # links that needed it one after the other: every link is, for as long
+MOST_WAIT = 60.0                                 # seconds waited for a stream that is not to be read yet (wait_until_ready())
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_needed: dict[str, float] = {}                   # links the way without a runtime failed for and the other did not: when
+_in_a_row, _runtime_until = 0, 0.0               # how many of them one after the other; until when every link goes that way
 
 wanted = lambda: False                           # noqa: E731  "Keep it current" is on (the app sets this)
 _lock = threading.RLock()
@@ -116,18 +132,82 @@ def fetch(url: str, largest: int = LARGEST) -> bytes:
     return data
 
 
-# ---------------------------------------------------------------- what yt-dlp is told
-def asking(**more) -> dict:
+# ---------------------------------------------------------------- what yt-dlp is told, and asked
+def asking(runtime: bool = False, **more) -> dict:
     """What every question to yt-dlp starts from, with `more` for this one.
 
-    Besides QUIET: the JavaScript runtimes it may use if it finds them (deephack's own deno by its place,
-    one on the PC by its name; Node has to be named to yt-dlp, which looks for deno alone otherwise), that
-    it may fetch its solver script from its own project on GitHub, and where it keeps that and what it has
-    worked out of YouTube's player: a folder of deephack's settings, where it would make a `.cache/yt-dlp`
-    in the user's own folder. See the head of this file."""
-    own = deno()
-    return {**QUIET, "js_runtimes": {"deno": {"path": str(own[1])} if own else {}, "node": {}},
-            "remote_components": ["ejs:github"], "cachedir": str(home() / "cache"), **more}
+    Besides QUIET: where it keeps what it fetches and works out, a folder of deephack's settings (it would
+    make a `.cache/yt-dlp` in the user's own folder), and no JavaScript runtime, not a deno it finds
+    either. With `runtime`: the runtimes it may use if it finds them (deephack's own deno by its place,
+    one on the PC by its name; Node has to be named to yt-dlp, which looks for deno alone otherwise), and
+    that it may fetch its solver script from its own project on GitHub. See the head of this file."""
+    told = {**QUIET, "js_runtimes": {}, "cachedir": str(home() / "cache")}
+    if runtime:
+        own = deno()
+        told.update(js_runtimes={"deno": {"path": str(own[1])} if own else {}, "node": {}}, remote_components=["ejs:github"])
+    return {**told, **more}
+
+
+def of_youtube(link: str) -> bool:
+    return bool(re.match(r"(https?://)?([\w-]+\.)*(youtube\.com|youtu\.be|youtube-nocookie\.com)(/|$)", link.strip(), re.I))
+
+
+def has_runtime() -> bool:
+    """There is a program yt-dlp may run YouTube's JavaScript in (which one, and whether it is new enough
+    for yt-dlp, is `runtime()`'s to say: that runs it)."""
+    return deno() is not None or any(shutil.which(program) for _, _, program, _, _ in RUNTIMES)
+
+
+def extract(link: str, process: bool = True, **more) -> dict:
+    """What yt-dlp finds out about a link (its `extract_info`; nothing is downloaded), asked with `more`.
+
+    The way that runs none of YouTube's JavaScript comes first. It is the quicker by a second, and its
+    streams may be read at once: the other way's are refused for some seconds where a video has an
+    advertisement in front (`wait_until_ready`). When that way fails for a YouTube link and there is a
+    runtime, the link is asked for once more with it. A link that was answered so is asked for with the
+    runtime first for the next hour, and every link is once `IN_A_ROW` of them needed it one after the
+    other: the way without has closed then, which is the day yt-dlp speaks of."""
+    global _in_a_row, _runtime_until
+    yt_dlp, now = module(), time.monotonic()
+    how = {} if process else {"process": False}
+
+    def ask(runtime: bool) -> dict:
+        with yt_dlp.YoutubeDL(asking(runtime, **more)) as ydl:
+            return ydl.extract_info(link, download=False, **how) or {}
+
+    if now < _runtime_until or now - _needed.get(link, float("-inf")) < RUNTIME_FIRST:
+        return ask(True)
+    try:
+        info = ask(False)
+    except Exception:                                        # noqa: BLE001  (whatever a site can do wrong)
+        if not of_youtube(link) or not has_runtime():
+            raise
+    else:
+        _in_a_row = 0
+        return info
+    info = ask(True)                                         # (a video that is not there fails here as well)
+    for other in [o for o, when in _needed.items() if now - when >= RUNTIME_FIRST]:
+        _needed.pop(other, None)
+    _needed[link], _in_a_row = now, _in_a_row + 1
+    if _in_a_row >= IN_A_ROW:
+        _runtime_until = now + RUNTIME_FIRST
+    return info
+
+
+def wait_until_ready(info: dict, sleep=None) -> float:
+    """Wait until the streams yt-dlp picked may be read; the seconds waited (0 nearly always).
+
+    YouTube hands out the streams of a video that has an advertisement in front before they can be read:
+    until the advertisement would be over, their addresses answer 403. yt-dlp says when that is
+    (`available_at`), and its own downloader waits for it. It is so for the player programs that the
+    JavaScript runtime gives yt-dlp, and not for the one deephack asks first. Seen on 4 Dec 2026: 403 at
+    0, 1 and 2 seconds after the answer, the stream there at 3.8."""
+    parts = info.get("requested_formats") or [info]
+    until = max((float(part.get("available_at") or 0) for part in parts), default=0.0)
+    wait = min(MOST_WAIT, until + 1.0 - time.time()) if until else 0.0       # (a whole second it is given as: one more)
+    if wait > 0:
+        (sleep or time.sleep)(wait)
+    return max(0.0, wait)
 
 
 def deno() -> tuple[str, Path] | None:

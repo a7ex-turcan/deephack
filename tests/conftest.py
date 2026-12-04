@@ -24,8 +24,14 @@ def no_fetched_yt_dlp(monkeypatch, tmp_path_factory):
     empty = tmp_path_factory.getbasetemp() / "no-settings"
     monkeypatch.setattr(ytdlp, "config_dir", lambda: empty)
     monkeypatch.setattr(ytdlp, "_loaded_from", None)
-    # Nor is this PC's deno or Node run to hear its version, which the window does when it is made (#52).
+    # Nor is this PC's deno or Node run to hear its version, which the window does when it is made (#52),
+    # or used: a test's link is asked for as on a PC that has neither, and what one test's links needed
+    # is not known to the next.
     monkeypatch.setattr(ytdlp, "_says", lambda program: "")
+    monkeypatch.setattr(ytdlp, "has_runtime", lambda: False)
+    monkeypatch.setattr(ytdlp, "_needed", {})
+    monkeypatch.setattr(ytdlp, "_in_a_row", 0)
+    monkeypatch.setattr(ytdlp, "_runtime_until", 0.0)
 
 
 @pytest.fixture(autouse=True)
