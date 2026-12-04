@@ -1,7 +1,9 @@
 """The Video mode, with a small video made here. Nothing is fetched from the net: the one test about a
 link gives yt-dlp's place to a stand-in."""
 import asyncio
+import json
 from pathlib import Path
+import shutil
 import sys
 import time
 import types
@@ -156,6 +158,187 @@ def test_a_links_address_is_not_asked_for_at_every_opening(clip, monkeypatch):
     play(player, 0.8)
     assert player.state == "playing" and player.title == "There" and len(asked) == 2
     player.stop()
+
+
+# ---------------------------------------------------------------- where a video was (issue #55)
+def kept_places() -> dict:
+    path = video.config_dir() / video.PLACES_NAME
+    return json.loads(path.read_text(encoding="utf8")) if path.is_file() else {}
+
+
+async def pictures_of(mode, seconds):
+    pictures, until = [], time.monotonic() + seconds
+    while time.monotonic() < until:
+        img = await mode.frame()
+        if img is not None:
+            pictures.append(img)
+        await asyncio.sleep(mode.tick or 0.02)
+    return pictures
+
+
+def drawn(source, **values) -> Video:
+    mode = Video({"source": str(source), **values})
+    mode.direct = True
+    return mode
+
+
+def test_a_videos_place_is_kept_unless_it_is_at_an_end_or_the_video_short_or_endless(tmp_path):
+    now = [1000.0]
+    places = video.Places(tmp_path / "settings" / "video-places.json", clock=lambda: now[0])
+    assert places.at("https://a") == 0.0 and not places.path.exists()            # nothing kept: from its beginning
+    places.keep("https://a", 754.26, 3600.04)
+    assert places.at("https://a") == 754.3
+    assert json.loads(places.path.read_text(encoding="utf8")) == {"https://a": [754.3, 3600.0, 1000]}
+    assert video.Places(places.path).at("https://a") == 754.3                    # the app's next start reads it
+    places.keep("https://a", 3600.0 - video.PLACE_EDGE + 1, 3600.0)              # in its last seconds: from the beginning
+    assert places.at("https://a") == 0.0 and json.loads(places.path.read_text(encoding="utf8")) == {}
+    places.keep("https://a", 754.0, 3600.0)
+    places.keep("https://a", video.PLACE_EDGE - 1, 3600.0)                       # ... and in its first: it has started again
+    assert places.at("https://a") == 0.0
+    places.keep("https://live", 5000.0, 0.0)                                     # a live stream: no length, nowhere to go back to
+    places.keep("C:/Videos/A short one.mp4", 40.0, video.PLACE_LEAST - 1)
+    assert places.at("https://live") == places.at("C:/Videos/A short one.mp4") == 0.0
+    assert json.loads(places.path.read_text(encoding="utf8")) == {}
+    for n in range(video.PLACES + 3):                                            # those played last, and no more
+        now[0] += 60
+        places.keep(f"https://v/{n}", 100.0 + n, 900.0)
+    now[0] += 60
+    places.keep("https://v/4", 500.0, 900.0)                                     # played again: it is the last one now
+    assert list(json.loads(places.path.read_text(encoding="utf8"))) == [
+        *(f"https://v/{n}" for n in range(3, video.PLACES + 3) if n != 4), "https://v/4"]
+    assert places.at("https://v/4") == 500.0 and places.at("https://v/2") == 0.0
+    places.path.write_text("not what was written", encoding="utf8")              # a file that cannot be read
+    assert places.at("https://v/5") == 0.0
+    places.keep("https://v/5", 300.0, 900.0)
+    assert places.at("https://v/5") == 300.0
+    places.path.write_text('{"https://x": "soon", "https://y": [1, 2], "https://z": [200, 900, 5]}', encoding="utf8")
+    assert places.at("https://x") == places.at("https://y") == 0.0 and places.at("https://z") == 200.0
+
+
+def test_a_video_goes_on_where_it_was_when_the_app_was_closed(clip, tmp_path, monkeypatch):
+    monkeypatch.setattr(video, "PLACE_LEAST", 1.0)           # (the clip is two seconds long)
+    monkeypatch.setattr(video, "PLACE_EDGE", 0.3)
+    other = tmp_path / "Another one.mp4"
+    shutil.copy(clip, other)
+
+    async def watch():
+        first = drawn(clip)
+        await pictures_of(first, 1.0)
+        left = first._player.position
+        assert 0.6 < left < 1.3 and kept_places() == {}      # (written every twenty seconds, and when it is closed)
+        await first.close()                                  # the engine does that when the app is closed
+        at, length, _ = kept_places()[str(clip)]             # (a frame may have come between the look and the closing)
+        assert left - 0.06 <= at <= left + 0.16 and 1.9 < length < 2.2
+
+        second = drawn(other)                                # another video: from its beginning
+        assert await pictures_of(second, 0.25) and second._player.position < 0.4
+        await second.close()
+
+        again = drawn(clip)                                  # the first one: where it was
+        seen = await pictures_of(again, 0.3)
+        assert seen and left - 0.1 <= again._player.position <= left + 0.45 and again._player.opened == 1
+        assert seen[0].getpixel((20, 320))[0] > 60 + 4 * 20 * (left - 0.15)      # (the clip is brighter as it goes on)
+        again._player.seek(1.85)                             # to its last moments, and closed there or just after
+        await pictures_of(again, 0.35)
+        await again.close()
+        assert str(clip) not in kept_places()
+
+        anew = drawn(clip)                                   # ... so it starts from its beginning
+        assert await pictures_of(anew, 0.25) and anew._player.position < 0.4
+        await anew.close()
+
+    run(watch())
+
+
+def test_a_videos_place_is_written_down_while_it_plays_and_once_while_it_stands(clip, monkeypatch):
+    monkeypatch.setattr(video, "PLACE_LEAST", 1.0)
+    monkeypatch.setattr(video, "PLACE_EDGE", 0.3)
+    monkeypatch.setattr(video, "PLACE_EVERY", 0.15)
+    notes, keep = [], video.Places.keep
+    monkeypatch.setattr(video.Places, "keep", lambda self, source, at, duration: notes.append(at) or keep(self, source, at, duration))
+
+    async def watch():
+        mode = drawn(clip)
+        await pictures_of(mode, 0.9)
+        assert len(notes) >= 3 and notes == sorted(notes)
+        there = kept_places()[str(clip)][0]
+        assert 0.3 <= there <= mode._player.position         # the app could crash now: a moment is lost, not the video
+        mode.act("pause")
+        await pictures_of(mode, 0.3)
+        del notes[:]
+        await pictures_of(mode, 0.6)                         # it stands: nothing new to write
+        assert notes == [] and kept_places()[str(clip)][0] == round(mode._player.position, 1)
+        crashed = drawn(clip)                                # nobody closed the first one
+        await pictures_of(crashed, 0.3)
+        assert crashed._player.position >= there - 0.1
+        mode._player.duration = 0.0                          # a live stream has no length: no place for it
+        mode._noted = (0.0, -1.0)
+        await mode.close()
+        assert str(clip) not in kept_places()
+        await crashed.close()
+
+    run(watch())
+
+
+def test_a_video_that_has_not_shown_a_picture_keeps_the_place_it_had(clip, monkeypatch):
+    monkeypatch.setattr(video, "PLACE_LEAST", 1.0)
+    monkeypatch.setattr(video, "PLACE_EDGE", 0.3)
+    video.Places(video.config_dir() / video.PLACES_NAME).keep("https://example.invalid/watch", 1.2, 2.0)
+
+    def unavailable(source, *how):
+        raise RuntimeError("ERROR: [youtube] abc: Video unavailable")
+
+    async def watch():
+        mode = Video({"source": "https://example.invalid/watch"}, player=lambda source, resolve: Player(source, unavailable))
+        mode.direct = True
+        assert await pictures_of(mode, 0.3) == [] and "Video unavailable" in mode.status
+        await mode.close()                                   # closed before it could play: it is nowhere
+        assert kept_places()["https://example.invalid/watch"][0] == 1.2
+
+    run(watch())
+
+
+def test_the_app_closed_and_started_and_a_setting_changed_leave_the_video_where_it_was(clip, tmp_path, monkeypatch):
+    """Through the engine, which closes its modes when the app is closed and when it makes them anew."""
+    monkeypatch.setattr(video, "PLACE_LEAST", 1.0)
+    monkeypatch.setattr(video, "PLACE_EDGE", 0.3)
+    config = Config(tmp_path / "config.json")
+    config.set("enabled", True)
+    config.set("mode", "video")
+    config.set_mode_setting("video", "source", str(clip))
+
+    def started() -> engine.Engine:
+        eng = engine.Engine(Config(tmp_path / "config.json"), use_device=False)
+        eng._drawing = True                                  # as with a cooler that is drawn on: the video plays
+        return eng
+
+    async def first_run():
+        eng = started()
+        task = asyncio.ensure_future(eng._main())
+        await asyncio.sleep(0.9)
+        mode, left = eng._mode, eng._mode._player.position
+        assert 0.4 < left < 1.2
+        eng.config.set_mode_setting("video", "fit", "fit")   # a setting of the mode is changed: it is made anew
+        eng.reload_mode()
+        await asyncio.sleep(0.45)
+        assert eng._mode is not mode and left - 0.1 <= eng._mode._player.position <= left + 0.6        # and goes on
+        left = eng._mode._player.position
+        eng.stop()                                           # the app is closed
+        await task
+        return left
+
+    async def second_run(left):
+        eng = started()
+        task = asyncio.ensure_future(eng._main())
+        await asyncio.sleep(0.45)
+        at = eng._mode._player.position
+        eng.stop()
+        await task
+        return at
+
+    left = run(first_run())
+    assert 0.6 < left < 1.65 and left - 0.1 <= kept_places()[str(clip)][0] <= left + 0.2
+    assert left - 0.1 <= run(second_run(left)) <= left + 0.6
 
 
 def test_a_link_is_asked_of_yt_dlp_for_a_stream_of_the_right_size(monkeypatch):

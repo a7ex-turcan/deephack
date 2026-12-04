@@ -32,11 +32,22 @@ How it works:
   address is not asked for again while it is young (`Kept`; 1.1 to 1.6 s on 4 Dec 2026, where asking
   YouTube first made it 2.6 to 3.2, and a second more with its JavaScript run).
 
+- **It goes on where it was** (issue #55). Where the video is gets written down every twenty seconds and
+  when the mode is closed, which the engine does when the app is closed: `Places`, a file in the
+  settings folder, for the ten videos played last. The next player for the same link or file starts
+  there: after the app was closed, after another video, after a setting of the mode was changed, after
+  a crash (twenty seconds lost). It is the opening in the middle that a pause's end has always been, so
+  the sound starts there too. Not for a place in the first or last fifteen seconds, a video shorter
+  than two minutes or a live stream (it has no length): those start from the beginning. Not for TikTok.
+  Against YouTube on 4 Dec 2026: closed at 1:02 of ten minutes, the next picture was from 1:02, 1.3 s
+  after the mode was made; a place 1:02:05 into a video of two hours, 4 s.
+
 Not done: the turn that phone videos ask for (one filmed upright plays on its side).
 """
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 import time
 from collections import deque
@@ -46,6 +57,7 @@ from pathlib import Path
 from PIL import Image
 
 from .. import filters, ytdlp
+from ..config import config_dir
 from ..render import H, W
 from ..sound import FRAME, RATE, Speaker
 from .base import Mode, Setting
@@ -81,6 +93,12 @@ BEHIND = 0.3                # a frame this late means the reading cannot keep up
 RETRY = 5.0                 # seconds before a video that would not open is tried again
 ADDRESS_GOOD = 1200.0       # seconds a link's address is used again without asking the site (Kept)
 RETRY_NEXT = 1.0            # ... and before the next one is tried, where there is a next one (`on_error`)
+# Where a video was, kept for the next time it is played (Places)
+PLACES_NAME = "video-places.json"
+PLACE_EVERY = 20.0          # seconds between two notes of where the video is, while it plays: what a crash can lose
+PLACE_EDGE = 15.0           # a place this near to a video's beginning or its end is not kept: from the beginning
+PLACE_LEAST = 120.0         # ... nor one in a video shorter than this
+PLACES = 10                 # videos whose place is kept: those played last
 OPEN_TIMEOUT = (15.0, 15.0)     # seconds to open the address, and to wait for more of it
 # what to ask YouTube for: H.264 when there is one (every ffmpeg decodes it, fast), and no more lines than needed
 FORMATS = "bestvideo[height<={0}][vcodec^=avc1]/bestvideo[height<={0}]/best[height<={0}]/best"
@@ -211,6 +229,46 @@ class Kept:
 
     def forget(self) -> None:
         self._kept = None
+
+
+class Places:
+    """Where videos were when they were last played, kept in a file, so that one goes on there after the
+    app was closed (issue #55): what was played (the link or the file's name, as it was given) -> seconds
+    into it, its length, when that was. The last `PLACES` videos.
+
+    No place is kept for a video with no length (a live stream has nowhere to go back to), for a short
+    one, or for a place at its very beginning or end: such a video starts from its beginning, and what
+    was kept for it is forgotten."""
+
+    def __init__(self, path: Path, clock=time.time):
+        self.path, self._clock = path, clock
+
+    def _known(self) -> dict:
+        try:
+            known = json.loads(self.path.read_text(encoding="utf8"))
+        except (OSError, ValueError):
+            return {}
+        return {source: kept for source, kept in known.items() if isinstance(kept, list) and len(kept) == 3
+                and all(isinstance(n, (int, float)) for n in kept)} if isinstance(known, dict) else {}
+
+    def at(self, source: str) -> float:
+        """Seconds into the video to go on from; 0: from its beginning."""
+        return float(self._known().get(source, (0.0,))[0])
+
+    def keep(self, source: str, at: float, duration: float) -> None:
+        known = self._known()
+        if duration >= PLACE_LEAST and PLACE_EDGE <= at <= duration - PLACE_EDGE:
+            known[source] = [round(at, 1), round(duration, 1), round(self._clock())]
+        elif known.pop(source, None) is None:
+            return                                           # nothing was kept, and nothing is
+        known = dict(sorted(known.items(), key=lambda kept: kept[1][2])[-PLACES:])
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            fresh = self.path.with_suffix(".tmp")
+            fresh.write_text(json.dumps(known, indent=1), encoding="utf8")
+            fresh.replace(self.path)
+        except OSError:                                      # a disk that is full: the video plays all the same
+            pass
 
 
 _graphs: dict[tuple, tuple] = {}             # (width, height, pixel format, fit) -> ffmpeg's filters for such frames
@@ -634,11 +692,14 @@ class Video(Mode):
                 hint="A wide picture fills the screen with its middle."),
         SOUND, PAUSE_KEY, BACK_KEY, FORWARD_KEY, MUTE_KEY,
     )
+    keeps_place = True                           # a video goes on where it was when it was last played (Places)
 
     def __init__(self, values: dict | None = None, player=Player):
         super().__init__(values)
         self._make_player = player
         self._player: Player | None = None
+        self._places = Places(config_dir() / PLACES_NAME) if self.keeps_place else None
+        self._noted = (0.0, 0.0)                 # when the video's place was last written down, and what it was
         self._shown = 0                          # number of the frame handed over last
         self._still = False                      # the one picture for a cooler that cannot be drawn on has been made
         self._muted = False                      # by the Mute button or key: until it is pressed again
@@ -698,6 +759,17 @@ class Video(Mode):
     def _name(self, source: str) -> str:
         return self._player.title or ("Video" if "://" in source else Path(source).stem)
 
+    def _note_place(self) -> None:
+        """Write down where the video is, for the next time it is played. Not before it has shown a
+        picture: until then it is nowhere, and what was kept for it stands."""
+        player = self._player
+        if self._places is None or player is None or player.latest()[1] is None:
+            return
+        at = player.position
+        if at != self._noted[1]:                 # (a paused video is written down once)
+            self._places.keep(player.source, at, player.duration)
+        self._noted = (time.monotonic(), at)
+
     async def frame(self) -> Image.Image | None:
         source = self._source()
         self.tick = TICK if self.direct else None
@@ -705,7 +777,13 @@ class Video(Mode):
             return None
         if self._player is None:
             self._player = self._new_player(source)
+            at = self._places.at(source) if self._places is not None else 0.0
+            if at:                               # where it was when the app was closed, or another video chosen
+                self._player.seek(at)
+            self._noted = (time.monotonic(), at)
         player = self._player
+        if time.monotonic() - self._noted[0] >= PLACE_EVERY:
+            await asyncio.to_thread(self._note_place)
         if not self.direct and self._still:
             return None
         level = self._level()
@@ -741,4 +819,5 @@ class Video(Mode):
 
     async def close(self) -> None:
         if self._player is not None:
+            self._note_place()                   # (the engine closes the modes when the app is closed)
             self._player.stop()

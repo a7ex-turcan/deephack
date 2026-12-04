@@ -14,6 +14,10 @@ Settings; a newer one is offered there when the cooler has an older one.
   play today will end, and that it then needs deno or Node 22 next to it. When a link will not open
   the old way, deephack now has yt-dlp use the one your PC has, and **Settings, YouTube links, Get
   deno** fetches deno for it (42 MB, from PyPI) if you want one. Until that day all is as it was.
+- **Video: it goes on where it was.** A video no longer starts from its beginning every time deephack
+  starts: where it was is written down when the app is closed, and every twenty seconds while it
+  plays. The places of the last ten videos are kept, so one you left for another goes on too. A video
+  shorter than two minutes, a live stream, and one left in its first or last seconds start anew.
 - **Video: a jump is a second quicker.** Ten seconds back or forward, the end of a pause and a video
   that starts again no longer ask YouTube where the video is: the answer is kept for twenty minutes.
 - **Sports: ten minutes of highlights after an NBA game, not twenty-five.** For some games the NBA's

@@ -374,6 +374,28 @@ def test_the_mode_plays_sound_as_loud_as_it_is_set_and_mute_silences_it(films):
     assert ("mute", "Mute") in Video.actions and {s.key: s.live for s in Video.settings}["sound"]
 
 
+def test_a_video_that_goes_on_where_it_was_has_its_sound_from_there_too(films, monkeypatch):
+    monkeypatch.setattr(video, "PLACE_LEAST", 1.0)             # (the film is three seconds long)
+    monkeypatch.setattr(video, "PLACE_EDGE", 0.3)
+    mode = video_mode(films, Device(), sound="40")
+    asyncio.run(frames(mode, 1.5))
+    left = mode._player.position
+    assert 1.0 < left < 1.8
+    asyncio.run(mode.close())                                  # the app is closed, and started
+    device = Device()
+    mode = video_mode(films, device, sound="40")
+    asyncio.run(frames(mode, 0.7))
+    assert mode._player.opened == 1 and device.heard and left - 0.1 < mode._player.position < left + 0.9
+    assert left - 0.1 < mode._player._speaker.position() < left + 0.9      # not the sound of its beginning
+    asyncio.run(mode.close())
+
+
+def test_tiktok_keeps_no_place(films):
+    mode = TikTok({}, feed=object())
+    assert mode._places is None and Video({})._places is not None
+    asyncio.run(mode.close())
+
+
 def test_sound_is_off_unless_switched_on_and_only_on_the_cooler(films):
     device = Device()
     mode = video_mode(films, device)

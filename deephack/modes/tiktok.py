@@ -153,6 +153,7 @@ class TikTok(Video):
     description = "Random videos, no account"
     glyph = ""
     actions = (("previous", "Previous"), ("next", "Next"), ("pause", "Pause"), ("mute", "Mute"))
+    keeps_place = False                          # a list of short videos: nothing to go on with after the app was closed
     settings = (
         Setting("topic", "Videos about", "choice", "120", TOPICS,
                 hint="Popular videos from TikTok's Explore page, as somebody who is not logged in sees it. Which ones "

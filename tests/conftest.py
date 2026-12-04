@@ -4,7 +4,7 @@ import time
 import pytest
 
 from deephack import device, filters, update, ytdlp
-from deephack.modes import claude_usage
+from deephack.modes import claude_usage, video
 
 from cooler import CoolerModel   # tests/ is on sys.path (pytest rootdir-relative imports)
 
@@ -32,6 +32,14 @@ def no_fetched_yt_dlp(monkeypatch, tmp_path_factory):
     monkeypatch.setattr(ytdlp, "_needed", {})
     monkeypatch.setattr(ytdlp, "_in_a_row", 0)
     monkeypatch.setattr(ytdlp, "_runtime_until", 0.0)
+
+
+@pytest.fixture(autouse=True)
+def no_kept_places(monkeypatch, tmp_path_factory):
+    """The Video mode writes down where a video was, in the user's settings folder, and goes on there the
+    next time (#55). Not in tests: each has a folder of its own for that, empty at first."""
+    empty = tmp_path_factory.mktemp("no-places")
+    monkeypatch.setattr(video, "config_dir", lambda: empty)
 
 
 @pytest.fixture(autouse=True)
