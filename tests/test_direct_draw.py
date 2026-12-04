@@ -131,7 +131,8 @@ def test_patch_only_adds_code_and_six_jumps(stock_image):
     changed = [at for at in range(len(stock_image)) if patched[at] != stock_image[at]]
     hooks = {address - patch.APP + i for address, _, _ in patch.HOOKS for i in range(4)}
     assert changed and set(changed) <= hooks
-    assert len(code) < 2048
+    assert len(code) < 2304                                   # (2084 with version 17. Not a limit of the cooler's, which
+                                                              # is the next line: a patch twice as long would be a mistake)
     # The bootloader (read from the cooler) writes the file 4 KiB at a time from 0xE000 to the end of the
     # flash at 0x80000 and stops there: a longer image would lose its end without a word.
     assert patch.MOST == 0x80000 - patch.APP and len(patched) <= patch.MOST
@@ -213,6 +214,72 @@ def test_stalled_frame_is_given_up_and_commands_work_again(cooler, tmp_path):
     driver.draw_jpeg(jpeg)
     cooler.run_for(0.3)
     assert on_screen(cooler, jpeg, tmp_path)
+
+
+def test_the_rest_of_a_frame_that_comes_late_is_thrown_away(cooler, tmp_path):
+    """A host that was held up for longer than the patch waits, and then sends the rest of its frame
+    (issue #83). Until version 16 the first of those packets was left for the stock firmware's upload
+    loop, which was not running: endpoint 1 was never armed again, and the cooler took no command and no
+    picture until the PC was restarted."""
+    driver, usb = cooler.driver(), cooler.machine.usb
+    jpeg, before = card("#309060", (20, 40, 460, 160)), card("#903090", (20, 500, 460, 620))
+    driver.draw_jpeg(before)
+    cooler.run_for(0.3)
+    assert driver._direct(len(jpeg), device.sum16(jpeg)) == device.DIRECT_GO
+    driver.dev.write(1, jpeg[:640])
+    cooler.run_for(patch.TIMEOUT_MS / 1000 + 0.2)
+    shown = state(cooler)["shown"]
+    driver.dev.write(1, jpeg[640:])                           # every packet of it is taken (bench.Timeout if one is not)
+    assert not usb.events and 1 in usb.ready                  # ... and the endpoint is armed for the next
+    now = state(cooler)
+    assert now["phase"] == 0 and now["received"] == 640 and now["sum"] == 1       # +24: a frame was given up
+    cooler.run_for(0.3)
+    assert state(cooler)["shown"] == shown and on_screen(cooler, before, tmp_path)      # none of it is shown
+    assert driver.uuid() == "" and state(cooler)["sum"] == 0  # a command is a command again, and ends the throwing away
+    # the same before an upload: what follows its command is the file, and is the stock firmware's
+    assert driver._direct(len(jpeg), device.sum16(jpeg)) == device.DIRECT_GO
+    driver.dev.write(1, jpeg[:640])
+    cooler.run_for(patch.TIMEOUT_MS / 1000 + 0.2)
+    driver.dev.write(1, jpeg[640:1280])
+    assert state(cooler)["sum"] == 1
+    driver.upload_jpeg(STORED_ID, cooler.stored)
+    cooler.run_for(1.0)
+    driver.show_slot(0)
+    cooler.run_for(0.5)
+    assert on_card(cooler) == {f"img/000_{STORED_ID}/angle_0.jpg": cooler.stored}
+    assert on_screen(cooler, cooler.stored, tmp_path) and state(cooler)["sum"] == 0
+    driver.draw_jpeg(jpeg)
+    cooler.run_for(0.3)
+    assert on_screen(cooler, jpeg, tmp_path)
+
+
+def test_the_driver_sends_no_frame_that_it_comes_late_to(cooler, tmp_path):
+    """The other half of issue #83, for a cooler that keeps an older patch: the driver looks at the time,
+    and a frame it was held up over is not sent. The cooler is left alone until it has given the frame up,
+    and the next command is a command."""
+    driver = cooler.driver()
+    before, jpeg = card("#903090", (20, 500, 460, 620)), card("#309060", (20, 40, 460, 160))
+    driver.draw_jpeg(before)
+    cooler.run_for(0.3)
+    direct, held = driver._direct, [device.DIRECT_LATE + 0.5]
+
+    def late(*args):
+        status = direct(*args)
+        if status == device.DIRECT_GO and held:
+            cooler.run_for(held.pop())                        # the PC, busy with something else
+        return status
+
+    driver._direct = late
+    with pytest.raises(TimeoutError, match="not sent"):
+        driver.draw_jpeg(jpeg)
+    now = state(cooler)
+    ticks = struct.unpack("<I", cooler.machine.uc.mem_read(patch.TICKS, 4))[0]
+    assert now["phase"] == 1 and now["received"] == 0 and ticks - now["started"] > patch.TIMEOUT_MS
+    assert patch.TIMEOUT_MS == device.DIRECT_WAIT * 1000 and device.DIRECT_LATE < device.DIRECT_WAIT
+    shown = now["shown"]
+    driver.draw_jpeg(jpeg)                                    # its ask ends the wait, and is answered
+    cooler.run_for(0.3)
+    assert on_screen(cooler, jpeg, tmp_path) and state(cooler)["shown"] == shown + 1 and 1 in cooler.machine.usb.ready
 
 
 def test_stored_pictures_still_work_after_direct_frames(cooler, tmp_path):

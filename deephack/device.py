@@ -77,6 +77,10 @@ PART_STEP = 16              # a part is so many pixels wide and high, or a multi
 DIRECT_MAX = 128 * 1024     # bytes of JPEG the patched firmware takes for one frame
 DIRECT_ASK = 0.004          # seconds between two asks while it says "later": it needs some 50 ms for a frame, and
                             # asking every 2 ms was 120 commands a second for 18 frames
+DIRECT_WAIT = 2.0           # seconds after its "go ahead" at which the patch gives a frame up that is not all there
+                            # (TIMEOUT_MS in tools/fw/patch.py)
+DIRECT_LATE = 1.0           # ... and a host that gets to sending the frame this long after it asked does not send
+                            # it: see draw_jpeg
 
 TYPE_JPG, TYPE_GIF = 0, 1   # slot type in the show / delete commands
 FILE_JPG, FILE_GIF = 1, 2   # file type in the upload header
@@ -459,7 +463,17 @@ class Mystique:
         was drawn last, and stays until the next part or page (patch version DIRECT_PARTS or later; ask
         draw_version()). Its width and height are multiples of PART_STEP. Raises NoPage when the page under
         it is not one that was drawn (a stored picture is on show, or nothing was drawn yet): draw the
-        page, then the part."""
+        page, then the part.
+
+        The patch gives a frame up that is not all there DIRECT_WAIT seconds after its "go ahead". A host
+        that is held up for that long between the answer and the picture (the PC busy, this program not
+        getting its turn) would send the picture to a cooler that no longer expects one, and until the
+        patch's version 17 that shut the cooler's first endpoint to every command and picture after it,
+        with one frame standing on the screen, until the PC was restarted (issue #83). So the time is
+        looked at here: a picture that would come late is not sent, the cooler is left alone until it has
+        given the frame up for certain, and TimeoutError is raised, as for a cooler that is busy. The
+        same error when the picture went out so late that the cooler may not have shown it. What cannot
+        be helped from here is a hold-up after the picture is handed to USB: that needs the newer patch."""
         box = None
         if at is None:
             if jpeg_size(jpeg) != (WIDTH, HEIGHT):
@@ -469,6 +483,7 @@ class Mystique:
         if len(jpeg) > DIRECT_MAX:
             raise ValueError(f"frame too large: {len(jpeg)} bytes, the firmware takes {DIRECT_MAX}")
         for _ in range(max(1, round(patience / DIRECT_ASK))):
+            asked = self._now()
             status = self._direct(len(jpeg), sum16(jpeg), box)
             if status == DIRECT_GO:
                 break
@@ -480,7 +495,22 @@ class Mystique:
             time.sleep(DIRECT_ASK)
         else:
             raise TimeoutError("the cooler did not take the frame")
-        self.dev.write(1, jpeg, self.timeout)       # the host controller cuts it into 64 byte packets
+        # The cooler's two seconds began between `asked` and `answered`: it has waited for no longer than
+        # the one says, and for no less than the other.
+        answered = self._now()
+        if answered - asked > DIRECT_LATE:
+            time.sleep(max(0.0, answered + DIRECT_WAIT + 0.1 - self._now()))     # the next command is one again
+            raise TimeoutError("held up after the cooler's go-ahead: the frame was not sent")
+        written = self.dev.write(1, jpeg, self.timeout)       # the host controller cuts it into 64 byte packets
+        if written != len(jpeg):                    # (pyusb raises nothing when the time runs out after a part)
+            raise usb.core.USBTimeoutError(f"the cooler took {written} of the frame's {len(jpeg)} bytes")
+        if self._now() - asked > DIRECT_WAIT - 0.1:
+            raise TimeoutError("held up while the frame went out: the cooler may not have shown it")
+
+    @staticmethod
+    def _now() -> float:
+        """Seconds, on the clock the cooler's waits are compared with (the emulator has one of its own)."""
+        return time.monotonic()
 
 
 class NoPage(RuntimeError):

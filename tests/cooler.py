@@ -26,6 +26,8 @@ FREE_FOR_UPLOAD, BUFFERS_TAKE = 2_514_000, 393_276
 UPLOAD_WAIT = 0x2000_0C2C               # counts while the firmware waits for a header: 0 at other times
 BUFFERS = 0x2000_F004                   # the patch's three buffers
 WAIT_BEGINS = 2                         # the wait begins a moment after 0F: this many looks at it see 0 first
+GIVEN_UP = 2.0                          # seconds after "go ahead" at which the patch gives a frame up
+LATE_DROPPED = 17                       # the version of the patch that throws away what comes of the frame after that
 NO_EFFECT = {0x05, 0x06, 0x0B, 0x0C, 0x0D, 0x0E, 0x10, 0x11, 0x15, 0x16, 0x17}   # answered, nothing to model
 
 
@@ -48,6 +50,9 @@ class CoolerModel:
         self.light_commands = 0
         self.parts = 0
         self._drawing: dict | None = None       # a frame that is coming in
+        self.now = 0.0                          # seconds on the cooler's clock; a test moves it (and the driver's waits)
+        self.shut = False                       # endpoint 1 takes nothing any more (see _gives_up)
+        self.late = 0                           # bytes of a frame that came after it was given up, and were dropped
         self._animated = False                  # an animation has been on the image screen since it was entered
         self.stuck = False                      # ... and a frame was drawn after: no further frame is taken (patch 1)
         self.mode: int | None = None            # device.MODE_*; None until the first CMD_MODE
@@ -105,6 +110,14 @@ class CoolerModel:
         if len(data) == 64 and data[:3] == bytes([0xAA, 0x2E, device.CMD_LIGHT]):
             data, more = data[:48], data[48:]       # the lights: one packet, of which the first 48 bytes are the command
         is_command = len(data) == 48 and data[:2] == b"\xaa\x2e"
+        if ep == 1 and self.shut:
+            raise usb.core.USBTimeoutError("endpoint 1 is not armed")
+        if ep == 1 and self._gives_up() and not is_command:
+            if int(self.direct) >= LATE_DROPPED:
+                self.late += len(data)
+                return len(data)
+            self.shut = True                    # the first packet is left for an upload loop that is not running
+            return min(len(data), 64)
         if self._drawing is not None:           # while a frame is coming in, everything on endpoint 1 is picture data
             self._draw_data(ep, data)
         elif self._upload is not None and not (is_command and data[42:46] == b"HIDC"):
@@ -246,7 +259,7 @@ class CoolerModel:
             elif box and self.screen[0] != "drawn":
                 status = device.DIRECT_NO_PAGE      # a part goes on a page that was drawn, and only while that is on show
             else:
-                self._drawing = {"size": size, "sum": total, "data": b"", "box": box}
+                self._drawing = {"size": size, "sum": total, "data": b"", "box": box, "since": self.now}
                 status = device.DIRECT_GO
             reply = bytes([status, int(self.direct) if int(self.direct) > 1 else 0])    # the first patch: no version
         elif cmd not in NO_EFFECT and cmd not in (device.CMD_FACTORY_RESET, device.CMD_DELETE_ALL):
@@ -261,6 +274,16 @@ class CoolerModel:
             self.buffers, self.drawn, self.part = False, None, None
 
     # ---- direct drawing: 20 with size and sum16, then the JPEG; it replaces the stored still on screen
+    def _gives_up(self) -> bool:
+        """A frame that is not all there two seconds after its "go ahead" is given up, which the patch sees to
+        when the next packet comes: True then. A command is a command again. Anything else is the rest of
+        the frame, from a host that was held up: thrown away from LATE_DROPPED on; before that it shut
+        endpoint 1 until the cooler was configured anew (issue #83)."""
+        if self._drawing is None or self.now - self._drawing["since"] <= GIVEN_UP:
+            return False
+        self._drawing = None
+        return True
+
     def _draw_data(self, ep: int, data: bytes) -> None:
         frame = self._drawing
         self.buffers = True

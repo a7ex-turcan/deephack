@@ -409,3 +409,120 @@ def test_a_mode_is_told_when_the_cooler_takes_bytes_at_full_speed(tmp_path, monk
         assert eng._fast is fast and eng._drawing, patch                  # (the main loop hands these to the mode)
         assert eng._turn == turn, patch                                   # from patch 12: a picture every turn of the panel
     assert 54 < 1 / device.TURN < 56 and device.SLOW_TURN == 2 * device.TURN
+
+
+# ---------------------------------------------------------------- a host that is held up (issue #83)
+def _held_up(monkeypatch, cooler, seconds):
+    """The PC is held up for so long between the cooler's "go ahead" and the driver's going on, once."""
+    direct, left = device.Mystique._direct, [seconds]
+
+    def late(self, *args):
+        status = direct(self, *args)
+        if status == device.DIRECT_GO and left:
+            cooler.now += left.pop()
+        return status
+
+    monkeypatch.setattr(device.Mystique, "_direct", late)
+
+
+def _slow_usb(monkeypatch, cooler, jpeg, seconds):
+    """... or after the picture was handed to USB, which the driver cannot see coming: once."""
+    write, left = cooler.write, [seconds]
+
+    def slow(ep, data, timeout=None):
+        if bytes(data) == jpeg and left:
+            cooler.now += left.pop()
+        return write(ep, data, timeout)
+
+    monkeypatch.setattr(cooler, "write", slow)
+
+
+@pytest.mark.parametrize("version", [1, 16, 17])
+def test_a_host_that_was_held_up_does_not_send_its_frame(cooler, monkeypatch, version):
+    """The patch gives a frame up two seconds after its "go ahead". The rest of one that comes later shut a
+    cooler with a patch before 17 to everything, until the PC was restarted: seen on a cooler that had
+    played a video since the day before. The driver looks at the time, and sends nothing to a cooler that
+    may have stopped waiting."""
+    cooler.direct = version
+    first, second = device.encode_jpeg(RED), device.encode_jpeg(BLUE)
+    with device.Mystique() as m:
+        m.set_mode(device.MODE_MOTION)
+        m.show_slot(0)
+        m.draw_jpeg(first)
+        _held_up(monkeypatch, cooler, device.DIRECT_LATE + 0.5)
+        began = cooler.now
+        with pytest.raises(TimeoutError, match="not sent"):
+            m.draw_jpeg(second)
+        assert cooler.screen == ("drawn", first) and cooler.draws == 1 and not cooler.shut and not cooler.late
+        # ... and the cooler was left alone until it had given the frame up for certain: the next command is one
+        assert cooler.now - began > device.DIRECT_LATE + 0.5 + device.DIRECT_WAIT
+        m.draw_jpeg(second)
+        assert cooler.screen == ("drawn", second) and cooler.draws == 2 and not cooler.violations
+        _held_up(monkeypatch, cooler, device.DIRECT_LATE - 0.5)            # a short hold-up is none
+        m.draw_jpeg(first)
+        assert cooler.screen == ("drawn", first) and cooler.draws == 3
+
+
+def test_a_frame_that_went_out_late_is_not_taken_for_drawn(cooler, monkeypatch):
+    """Held up after the picture was handed to USB. Patch 17 throws the late picture away and goes on: the
+    driver says that it may not have been shown, and it is drawn again. An older patch takes one packet of
+    it and nothing after: that is not a frame that was drawn either, and the engine is told."""
+    first, second = device.encode_jpeg(RED), device.encode_jpeg(BLUE)
+    cooler.direct = 17
+    with device.Mystique() as m:
+        m.set_mode(device.MODE_MOTION)
+        m.show_slot(0)
+        m.draw_jpeg(first)
+        _slow_usb(monkeypatch, cooler, second, device.DIRECT_WAIT + 0.5)
+        with pytest.raises(TimeoutError, match="may not have shown"):
+            m.draw_jpeg(second)
+        assert cooler.late == len(second) and cooler.screen == ("drawn", first) and not cooler.shut
+        m.draw_jpeg(second)
+        assert cooler.screen == ("drawn", second) and cooler.draws == 2
+
+    cooler.direct = 16
+    with device.Mystique() as m:
+        _slow_usb(monkeypatch, cooler, first, device.DIRECT_WAIT + 0.5)
+        with pytest.raises(device.usb.core.USBTimeoutError, match="64 of the frame"):
+            m.draw_jpeg(first)
+        assert cooler.shut and cooler.screen == ("drawn", second)
+        with pytest.raises(device.usb.core.USBTimeoutError):
+            m.set_mode(device.MODE_MOTION)
+
+
+def test_a_cooler_that_answers_nothing_is_called_silent_and_not_missing(tmp_path, monkeypatch, cooler):
+    """It is on USB and lets itself be opened, and its first endpoint takes nothing: "check the cable" is not
+    what is to be said, and the window says "restart the PC" (engine state "silent")."""
+    cooler.direct = 16
+    eng = _engine(tmp_path, monkeypatch)
+    states = []
+    eng.stateChanged.connect(states.append)
+
+    def seen():
+        eng._emit_state(True)
+        return states[-1]["device"]
+
+    _show(eng, RED)
+    assert seen() == "connected" and cooler.screen == _drawn(RED)
+    cooler.shut = True
+    _show(eng, BLUE, steps=1)
+    assert seen() == "missing" and cooler.screen == _drawn(RED)           # the frame stands, as it did on the desk
+    for attempt in range(engine.SILENT_AFTER):
+        assert seen() == "missing", attempt                               # once is not yet "silent"
+        eng._next_open = 0.0
+        eng._device_step(True)
+    assert seen() == "silent" and states[-1]["firmware"] is None
+    eng._next_open = 0.0
+    eng._device_step(True)
+    assert seen() == "silent"                                             # and stays so while it is tried again
+    cooler.shut = False                                                   # the PC was restarted
+    eng._next_open = 0.0
+    _show(eng, BLUE)
+    assert seen() == "connected" and cooler.screen == _drawn(BLUE) and eng._silent == 0
+
+    monkeypatch.setattr(device.libusb_package, "find", lambda **kwargs: None)       # unplugged: that is "missing"
+    eng._drop_device()
+    for _ in range(engine.SILENT_AFTER + 1):
+        eng._next_open = 0.0
+        eng._device_step(True)
+    assert seen() == "missing"

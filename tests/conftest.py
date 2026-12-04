@@ -86,6 +86,8 @@ def cooler(monkeypatch):
     for name in ("claim_interface", "release_interface"):
         monkeypatch.setattr(device.usb.util, name, lambda dev, interface: None)
     monkeypatch.setattr(device.usb.util, "dispose_resources", lambda dev: None)
-    monkeypatch.setattr(device.time, "sleep", lambda seconds: None)     # the wait for the flash write
+    monkeypatch.setattr(device.time, "sleep", lambda seconds: setattr(model, "now", model.now + seconds))
+    monkeypatch.setattr(device.Mystique, "_now", lambda self: model.now)        # the driver's waits take no time
+                                                                                # of ours: they are the cooler's clock
     yield model
     assert not model.violations, "the cooler model saw: " + "; ".join(model.violations)

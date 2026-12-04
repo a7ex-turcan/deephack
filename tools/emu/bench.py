@@ -100,6 +100,9 @@ class EmulatedCooler:
             def close(self):
                 pass
 
+            def _now(self):
+                return cooler.machine.ticks / 1000      # the cooler's clock: a frame's two seconds are counted on it
+
             def upload_jpeg(self, file_id, jpeg):
                 self._upload(super().upload_jpeg, file_id, jpeg)
 

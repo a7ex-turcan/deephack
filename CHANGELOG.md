@@ -10,6 +10,14 @@ Settings; a newer one is offered there when the cooler has an older one.
 
 ## Unreleased
 
+- **A screen that froze for good.** With the direct drawing firmware, a PC that was held up for two
+  seconds in the middle of a frame could leave the cooler taking no pictures and no commands until the
+  PC was restarted: one frame stood on the screen. deephack no longer sends a frame it comes late to.
+- **Direct drawing firmware 17**, offered in Settings: the cooler throws away what comes late of a frame
+  and goes on, however the PC was held up.
+- **"Cooler does not answer."** A cooler that is connected and takes nothing is no longer called "not
+  found", with the advice to check the cable: the window says that it does not answer, and that a
+  restart of the PC brings it back.
 - **Highlights and music videos: found at the first look more often.** One answer in ten of YouTube's
   search comes without the videos' channels, and nothing could be picked from such an answer: the Sports
   mode then said there were no highlights yet and looked again ten minutes later. It is asked again at

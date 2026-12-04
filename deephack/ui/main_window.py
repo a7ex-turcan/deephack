@@ -49,6 +49,9 @@ APP_KEYS = (("key_next_mode", "Next mode", "Puts the mode after the one on the c
 
 
 REFUSED = "Windows will not give deephack this key: another program has it, or it is no single key."
+SILENT = ("The cooler is connected and answers nothing, so its screen stands still. Restart the PC to get it back. "
+          "It can get like this when the PC is held up in the middle of a frame; version 17 of the direct drawing "
+          "firmware puts an end to that.")              # the engine's "silent": issue #83
 
 
 def _card() -> tuple[QFrame, QVBoxLayout]:
@@ -944,16 +947,23 @@ class MainWindow(QMainWindow):
             self._dot.set_color(style.MUTED)
             self._device_title.setText("Preview mode")
             self._device_sub.setText("The cooler is not touched")
+        elif dev == "silent":
+            self._dot.set_color(style.ERR)
+            self._device_title.setText("Cooler does not answer")
+            self._device_sub.setText("Restart the PC")
         else:
             self._dot.set_color(style.ERR)
             self._device_title.setText("Cooler not found")
             self._device_sub.setText("Check the USB header cable")
-        self._banner.setVisible(dev == "busy")
+        self._banner.setVisible(dev in ("busy", "silent"))
         if dev == "busy":
             running = state["deepcool_running"]
             self._banner_text.setText("The DeepCool app is running and holds the display exclusively. Quit it to let deephack draw."
                                       if running else "Another program holds the cooler's USB interface. Close it, then retry.")
             self._banner_button.setText("Quit DeepCool app" if running else "Retry")
+        elif dev == "silent":
+            self._banner_text.setText(SILENT)
+            self._banner_button.setText("Retry")
         if self._viewing == self._live:
             now = state.get("mode_status", "")
         else:

@@ -826,6 +826,72 @@ the RAM sticks beside the pump head, where the right side's light falls:
   half blue; pages gave the colour of what is on them (the Claude Code page orange, the weather page
   blue, a red album cover red).
 
+#### Version 17: the rest of a frame that comes late
+
+**What was seen** (4 Dec 2026, issue #83). The cooler, with patch 16, had played a video since the
+afternoon before. In the morning its screen stood on one frame, with deephack running.
+
+- deephack's engine, read with py-spy: in `Mystique.set_mode`, called from the reopening of the cooler,
+  waiting in libusb's bulk write of 48 bytes. It opened the cooler, sent its first command, ran out of
+  its two seconds, closed the cooler and began again, every five seconds.
+- Windows: the device there and "OK", arrived when the PC was started, never removed since.
+- From a script: the device's status and all four endpoints' answered, none halted. A command on
+  endpoint 2 was taken and acknowledged in under 10 ms. A command on endpoint 1 was not taken.
+- Nothing that libusb can send from an ordinary account changed that: clearing the pipes, its reset of
+  the device (on WinUSB a reset of the pipes, not of the port), "set interface", and "set
+  configuration", which it answers by itself on Windows.
+
+**Why.** The patch gives a frame up that is not all there two seconds after its "go ahead", and sees to
+that when the next packet comes (`usb_expired`). If that packet is a command, all is well: a host that
+died half way is what the two seconds were for, and a test had it. If it is the rest of the frame, from
+a host that was only held up, versions 1 to 16 handed it to the stock handler as "not ours", and the
+stock handler does with it what it does with any packet that is no command: it leaves it in the buffer
+for the upload loop and arms the endpoint when that loop has taken it (see "The USB device
+controller"). No upload was running. The endpoint stayed unarmed, the host was held off with NAKs for
+good, and only what arms the endpoint without a packet from it was left: a reset of the bus or "set
+configuration", which is a restart of the PC.
+
+In the emulator, with the image of version 16 as the app flashes it: a frame of 8380 bytes begun, 640
+of them sent, 2.2 s without a packet, then the rest in one write.
+
+```
+after 640 bytes:   receiving, 640 of 8380 | endpoint 1 armed
+the rest:          one packet taken, 120 more left with the host
+then:              idle, 640 received | endpoint 1 not armed
+five seconds on:   endpoint 1 not armed, endpoint 2 armed; a command is not taken
+set configuration: endpoint 1 armed; commands and frames as before
+```
+
+**Version 17** remembers that a frame was given up (the byte at +24 of its state, which was the sum
+counted along until version 14). While that is so, a packet on endpoint 1 that does not begin `AA 2E`
+is the rest of that frame: it is thrown away and the endpoint armed again at once (`RXCR` = 4, then 8),
+which is what the host waits for. A packet that does begin `AA 2E` is a command, ends the throwing
+away, and goes to the dispatcher as ever: so a stock upload after it gets its file, which no command
+goes before. The new routine, `usb_other`, lies after everything else (56 bytes: 2084 of code, the
+image 463 960); `usb_hook` jumps there where it used to compare, and has three `nop`s that never run
+in the bytes this freed, so that every routine of version 16 is where it was. How fast a frame comes
+in has depended on where the code lies (see "Version 9").
+
+The same in the emulator with version 17: every late packet taken, endpoint 1 armed all along, nothing
+of the frame shown, the next command answered, an upload stored and shown, and a frame drawn after it
+(`test_the_rest_of_a_frame_that_comes_late_is_thrown_away`). **Not on the cooler yet.**
+
+**For coolers that keep an older patch** the driver looks at the time (`Mystique.draw_jpeg`). A frame
+it gets to more than a second after it asked is not sent: the cooler is left alone until 2.1 s after
+its answer, when the frame is given up for certain and the next command is a command, and the frame is
+drawn again. That covers a hold-up between the answer and the picture, which is where a program that
+does not get its turn is held up. A hold-up after the picture was handed to USB cannot be seen coming,
+and needs version 17. A write that sent only a part of a frame is an error now (pyusb raises nothing
+when the time runs out after some bytes), and so is one that ended later than the cooler waits.
+
+And a cooler that is on USB, opens, and answers nothing twice in a row is "silent" to the engine, not
+"missing": the window says that it does not answer and that the PC is to be restarted, where it said
+that the cooler was not found and the cable was to be checked.
+
+Not known: what held the PC up for two seconds in the middle of a frame, and whether Windows starting
+the device anew (`pnputil /restart-device`, as an administrator) arms the endpoint as a restart of the
+PC does.
+
 #### On the cooler
 
 Flashed on 19 Nov 2026 with `python tools/fw/flash.py patched --i-accept-the-risk`, to the one cooler,

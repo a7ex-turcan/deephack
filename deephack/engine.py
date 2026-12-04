@@ -35,6 +35,8 @@ LIGHT_FADE, LIGHT_FADE_FAST = 0.4, 0.12      # seconds in which the lights cover
 LIGHT_EVERY_OWN = 0.03       # ... and for a mode that says the colours itself (Mode.lights): it may be following a beat
 MIN_UPLOAD_INTERVAL = 8.0     # seconds between flash writes, whatever the mode asks for
 REOPEN_INTERVAL = 3.0
+SILENT_AFTER = 2            # times in a row the cooler was found on USB and answered nothing, before it is called
+                            # "silent" and no longer "missing" (see _device_step)
 TICK = 0.5
 CLOCK_SYNC = 3600.0         # the sensor screens' clock is set when shown and then hourly
 FLIP_INTERVAL = 0.1         # stored pictures: the firmware shows ten a second and drops what comes faster
@@ -156,7 +158,8 @@ class Engine(QThread):
                                                       # animation: (slot type, ms a frame), see _animation_slot)
         self._frame_digest: tuple[int, bytes] | None = None   # (frame seq, digest), computed once per frame
         self._dev: device.Mystique | None = None
-        self._dev_state = "missing" if use_device else "preview"   # connected | busy | missing | preview
+        self._dev_state = "missing" if use_device else "preview"   # connected | busy | missing | silent | preview
+        self._silent = 0                  # times in a row the cooler was opened and did not answer its first command
         self._next_open = 0.0
         self._on_screen = None            # "ours" | "restore" | (screen, layout) of a sensor screen | None (unknown)
         self._display = None              # the device's display mode, device.MODE_*
@@ -403,12 +406,22 @@ class Engine(QThread):
                 self._lights = patch >= device.LIGHT_VERSION
                 self._veiled = self._can_draw     # a deephack that was killed may have left a drawn frame up
             except device.DeviceBusy:
-                self._dev, self._dev_state = None, "busy"
+                self._dev, self._dev_state, self._silent = None, "busy", 0
                 return
-            except (RuntimeError, usb.core.USBError):
+            except (RuntimeError, usb.core.USBError) as e:
+                # A cooler that is on USB, lets itself be opened and answers nothing is not one that is
+                # missing, and no cable is to be checked: its first endpoint takes no packets any more. A
+                # direct drawing patch before 17 gets there when the rest of a frame comes late (issue
+                # #83), and nothing sent from here brings it back: the cooler is to be configured anew,
+                # which a restart of the PC does. The window says so.
+                unanswered = self._dev is not None and isinstance(e, usb.core.USBTimeoutError)
                 self._drop_device()
+                self._silent = self._silent + 1 if unanswered else 0
+                if self._silent >= SILENT_AFTER:
+                    self._dev_state = "silent"
                 self._flash_checked(now)
                 return
+            self._silent = 0
             self._flash_checked(now)
             self._dev_state = "connected"
             self._on_screen = None

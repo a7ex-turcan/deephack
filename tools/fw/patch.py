@@ -12,7 +12,7 @@ has it: without this assembler, and without DeepCool's image. Do that after ever
 compares the two).
 
 The stock image (v2.70 only, checked by hash) is DeepCool's and is read from the installed app. The
-patch appends about 2000 bytes of code after it and redirects six places in it:
+patch appends about 2100 bytes of code after it and redirects six places in it:
 
     where                         stock                         patched
     0x109A4  main, before loop    sets a "running" flag         ... and clears the patch's state
@@ -42,6 +42,14 @@ the picture widget of the image screen with lv_img_set_src, exactly as the stock
 file it has read into RAM; LVGL redraws and the hardware decoder writes into the frame buffer. No file,
 no screen change. A frame that stalls for two seconds is given up, so a host that dies half way cannot
 leave the cooler taking commands for picture data.
+
+A host that was only held up sends the rest of such a frame after all (version 17, issue #83). Those
+packets are thrown away, each with the endpoint armed again at once, until one comes that begins like a
+command (`AA 2E`). Up to version 16 the first of them went to the stock handler, which leaves a packet
+that is no command in its buffer for the upload loop and arms the endpoint only when that loop has taken
+it: with no upload running, never. The cooler then took nothing on endpoint 1 any more, with one frame
+standing on its screen, until it was configured anew (the PC restarted). It happened on a cooler that
+had played a video since the day before.
 
 A part of the picture (version 3) goes to a second, small picture: an lv_img the patch makes as the
 child of the picture widget, puts at x, y and gives the part's buffer. The stock firmware decodes a
@@ -144,7 +152,7 @@ LIGHT_TIMEOUT_MS = 3000                     # no command 24 for so long: the coo
 UPLOAD = 0x0F                               # the stock firmware's "an upload is coming"
 PEEK_MOST = 39                              # bytes a reply carries
 GO, LATER, REFUSED, NO_PAGE = 0x10, 0x11, 0x12, 0x13
-VERSION = 16                                # of this patch, in every reply to the command (see CHANGES)
+VERSION = 17                                # of this patch, in every reply to the command (see CHANGES)
 CHANGES = {
     1: "the first: draws a JPEG from USB. Answers 0 where the version is now",
     2: "frames are also shown while lv_task_handler does not return (#22); the reply has the version",
@@ -162,6 +170,7 @@ CHANGES = {
     14: "a packet is copied by the firmware's own memcpy and the frame's sum is checked in the main loop, not byte by byte in the USB interrupt",
     15: "the three buffers go back to the heap when an upload is announced, or when asked: an upload needs 2 MiB of it in one piece",
     16: "the 14 lights on the pump head take their colours from the host and fade to them, sixty steps a second",
+    17: "the rest of a frame that comes after the frame was given up is thrown away: it shut the cooler to every command and picture until the PC was restarted (#83)",
 }
 STATE_SIZE = 208                            # bytes of the patch's RAM (see the layout above SOURCE)
 TIMEOUT_MS = 2000
@@ -224,7 +233,10 @@ BRANCHES = {"b", "bl", "cbz", "cbnz"} | {"b" + c for c in "eq ne hs lo mi pl vs 
 # state: +0 u8 phase (0 idle, 1 receiving, 2 ready to show)   +1 u8 buffers wanted
 #        +2 u8 page: which buffer the picture widget shows (1 to 3; 0: none of ours yet)
 #        +3 u8 part: which buffer the small picture on top of it shows (0: none, it is hidden)
-#        +4, +8, +12 the three buffers   +16 size   +20 received   +24 (not used since 14)   +28 expected sum
+#        +4, +8, +12 the three buffers   +16 size   +20 received   +28 expected sum
+#        +24 u8 a frame was given up, and no command has come since: what comes now and is no command is the
+#            rest of it, and is thrown away (17; the word was the sum as it was counted until 14, and is
+#            cleared with every frame that begins)
 #        +32 tick at start   +36 frames shown   +40 u8 the buffer being filled   +41 u8 1: it is a part
 #        +44 u16 x, +46 u16 y of the part   +48 its lv_img_header_t (which has its size)
 #        +52, +56 the same two words of the part before it: where the small picture is now
@@ -374,16 +386,16 @@ usb_copied:
     strb    r3, [r7, #0]
 usb_more:
     pop     {{r4, r5, r7, pc}}
-usb_expired:
+usb_expired:                            @ The frame is given up, and what is still on its way from the host is to
+    movs    r3, #1                      @ be thrown away (version 17, see usb_other).
+    strb    r3, [r2, #24]
     movs    r3, #0
     strb    r3, [r2, #0]
-usb_stock:
-    ldrb    r0, [r4]                    @ what the jump here replaced
-    cmp     r0, #0xaa
-    beq     usb_maybe_command
-    b.w     usb_done
-usb_maybe_command:
-    b.w     usb_command
+usb_stock:                              @ (After the jump, three that never run: every routine after this one
+    b.w     usb_other                   @ keeps the place that was its own in version 16. How fast a frame comes
+    nop                                 @ in has depended on where the code lies: see the note above SOURCE. And
+    nop                                 @ the routine's last line has no comment: Keystone took none there.)
+    nop
 
 command_hook:                           @ r0 = command, r1 = 0, r2 = 0; runs in the USB interrupt
     cmp     r0, #{COMMAND}
@@ -1138,6 +1150,36 @@ init_clear:
     str     r1, [r0, r2]
     bne     init_clear
     bx      lr
+
+usb_other:                              @ r2 = state, r4 = the packet: one that is not part of a frame coming in
+    ldrb    r3, [r2, #24]
+    cmp     r3, #0
+    bne     usb_late
+usb_plain:
+    ldrb    r0, [r4]                    @ what the jump to usb_hook replaced
+    cmp     r0, #0xaa
+    beq     usb_maybe_command
+    b.w     usb_done
+usb_maybe_command:
+    b.w     usb_command
+usb_late:                               @ A frame was given up, and this is the first command after it, or more of
+    ldrb    r0, [r4]                    @ the frame: its host was held up, and sends the rest now. The stock
+    cmp     r0, #0xaa                   @ handler leaves a packet that is no command where it is for its upload
+    bne     usb_drop                    @ loop to take, and arms the endpoint again only when that has taken it:
+    ldrb    r0, [r4, #1]                @ with no upload running, never. The cooler then took nothing on endpoint
+    cmp     r0, #0x2e                   @ 1 until it was configured anew, with one frame standing on its screen
+    bne     usb_drop                    @ (issue #83). So such a packet is dropped here, and the endpoint armed.
+    movs    r3, #0
+    strb    r3, [r2, #24]               @ a command: the host has gone on
+    b       usb_plain
+usb_drop:
+    movw    r3, #{RXCR1 & 0xFFFF}
+    movt    r3, #{RXCR1 >> 16}
+    movs    r5, #4
+    str     r5, [r3]
+    movs    r5, #8
+    str     r5, [r3]
+    pop     {{r4, r5, r7, pc}}
 """
 
 
