@@ -19,12 +19,30 @@ A fetched copy can still fail in the packaged app where it works from source: th
 parts of Python's own library that something in it uses, and a later yt-dlp may want one more. It is
 thrown away then like any copy that does not load, and `state.json` in its folder says why ("dropped").
 
-Not done: yt-dlp says YouTube will need a JavaScript runtime (deno) next to it before long. deephack
-brings none, and this fetches none.
+**YouTube's own JavaScript** (issue #52). YouTube hands its videos out through several player programs.
+yt-dlp reaches one of them without running any JavaScript, and that is how every link played until now;
+yt-dlp calls it deprecated ("YouTube extraction without a JS runtime"). The others give their streams
+only to somebody who has worked out a puzzle that is set in the player's JavaScript, for which yt-dlp
+needs a program to run JavaScript in (deno by choice, Node 22 or later as well) and its own solver
+scripts. Tried on 4 Dec 2026: with deno or Node, yt-dlp 2026.11.23 had a video from two player programs,
+61 formats where there were 53, in 2.3 to 3.0 s where it took 1.1 to 1.3; with yt-dlp 2026.10.26 the
+puzzle was not solved (YouTube's player had changed since) and the video came the old way, with nothing
+said. So a runtime is a second way in, as good as the yt-dlp next to it is new.
+
+- `asking()` is what every question to yt-dlp starts from. It names the runtimes yt-dlp may use
+  (deephack's own deno if it has fetched one, a deno this PC has, a Node this PC has: yt-dlp looks for
+  them and takes what is new enough), lets yt-dlp fetch its solver script from its own project on GitHub
+  (checked there against the hash that yt-dlp carries for it), and gives it a folder in deephack's
+  settings to keep that script and what it has worked out of a player in.
+- **deno, when asked.** `get_deno()` behind the button in Settings: from PyPI, where deno's makers put it
+  as a package of Python's and yt-dlp names it as the one to install (42 MB for Windows; MIT). Checked as
+  yt-dlp is, by the size and SHA-256 that PyPI names, unpacked to the one program, and run once for its
+  version before it is kept. deephack fetches none by itself: links play without it today.
+- With no runtime on the PC everything is as it was.
 
 Whose certificates yt-dlp trusts: the Windows stores', as before certifi came with deephack (deephack/net.py).
 With certifi installed yt-dlp would trust its list alone, and stop working behind an antivirus or a proxy
-that reads HTTPS with a root of its own. `QUIET` says no to that; every question to yt-dlp starts from it.
+that reads HTTPS with a root of its own. `QUIET` says no to that, and is said with every question to yt-dlp.
 """
 from __future__ import annotations
 
@@ -34,6 +52,7 @@ import io
 import json
 import re
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -48,11 +67,21 @@ INDEX = "https://pypi.org/pypi/yt-dlp/json"
 DAY, HOUR = 86400.0, 3600.0
 LARGEST = 40 << 20                               # bytes: ten times what it is today
 TIMEOUT = 20.0
-QUIET = {"quiet": True, "no_warnings": True, "compat_opts": ["no-certifi"]}    # what every question to yt-dlp starts from
+QUIET = {"quiet": True, "no_warnings": True, "compat_opts": ["no-certifi"]}    # said with every question to yt-dlp (asking())
 ASKS = 3                                         # times a search is asked when its answer has no channels (search())
+DENO_INDEX = "https://pypi.org/pypi/deno/json"
+DENO_LARGEST = 160 << 20                         # bytes: its package for Windows is 42 MB today
+DENO_FOR = "-win_amd64.whl"                      # the package that has deno.exe for this kind of PC
+# The runtimes yt-dlp is told it may use, as Settings names them: (yt-dlp's name, the name, the program, how its
+# `--version` begins, the oldest yt-dlp takes). deno before Node, as yt-dlp has it.
+RUNTIMES = (("deno", "deno", "deno", r"deno (\d+)\.(\d+)\.(\d+)", (2, 3, 0)),
+            ("node", "Node", "node", r"v(\d+)\.(\d+)\.(\d+)", (22, 0, 0)))
+SAYS_WITHIN = 10.0                               # seconds a runtime may take to say its version
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 wanted = lambda: False                           # noqa: E731  "Keep it current" is on (the app sets this)
 _lock = threading.RLock()
+_deno_lock = threading.Lock()                    # one fetch of deno at a time
 _loaded_from: str | None = None                  # "" for deephack's own, a folder for a fetched one; None: not loaded yet
 
 
@@ -78,13 +107,103 @@ def number(version: str) -> tuple[int, ...]:
     return tuple(int(part) for part in re.findall(r"\d+", version or ""))
 
 
-def fetch(url: str) -> bytes:
+def fetch(url: str, largest: int = LARGEST) -> bytes:
     request = urllib.request.Request(url, headers={"User-Agent": f"deephack/{__version__}"})
     with net.urlopen(request, timeout=TIMEOUT) as answer:
-        data = answer.read(LARGEST + 1)
-    if len(data) > LARGEST:
+        data = answer.read(largest + 1)
+    if len(data) > largest:
         raise OSError("more than was expected")
     return data
+
+
+# ---------------------------------------------------------------- what yt-dlp is told
+def asking(**more) -> dict:
+    """What every question to yt-dlp starts from, with `more` for this one.
+
+    Besides QUIET: the JavaScript runtimes it may use if it finds them (deephack's own deno by its place,
+    one on the PC by its name; Node has to be named to yt-dlp, which looks for deno alone otherwise), that
+    it may fetch its solver script from its own project on GitHub, and where it keeps that and what it has
+    worked out of YouTube's player: a folder of deephack's settings, where it would make a `.cache/yt-dlp`
+    in the user's own folder. See the head of this file."""
+    own = deno()
+    return {**QUIET, "js_runtimes": {"deno": {"path": str(own[1])} if own else {}, "node": {}},
+            "remote_components": ["ejs:github"], "cachedir": str(home() / "cache"), **more}
+
+
+def deno() -> tuple[str, Path] | None:
+    """deephack's own deno, if it has fetched one: (version, the program)."""
+    version = str(_state().get("deno") or "")
+    program = home() / "deno" / version / "deno.exe"
+    return (version, program) if version and program.is_file() else None
+
+
+def _says(program) -> str:
+    """What a program prints when asked for its version; "" when it cannot be run."""
+    try:
+        return subprocess.run([str(program), "--version"], capture_output=True, text=True, timeout=SAYS_WITHIN,
+                              stdin=subprocess.DEVNULL, creationflags=_NO_WINDOW).stdout
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return ""
+
+
+def runtime() -> tuple[str, str, str]:
+    """The JavaScript runtime yt-dlp has for YouTube, for Settings to name: (name, version, whose), where
+    whose is "deephack" for the deno it has fetched and "pc" for one that is installed on this PC. A
+    program on the PC that is too old for yt-dlp is ("Node", "20.11.0", "old"), when there is nothing
+    better; ("", "", "") when there is none at all. Runs what it finds for its version: a moment."""
+    own, old = deno(), None
+    if own is not None:
+        return "deno", own[0], "deephack"
+    for _, name, program, begins, least in RUNTIMES:
+        found = re.match(begins, _says(where) if (where := shutil.which(program)) else "")
+        if found and tuple(map(int, found.groups())) >= least:
+            return name, ".".join(found.groups()), "pc"
+        old = old or (found and (name, ".".join(found.groups()), "old"))
+    return old or ("", "", "")
+
+
+def get_deno() -> tuple[str, str]:
+    """Fetch deno and keep it for yt-dlp: ("fetched", version), ("current", version) when deephack has the
+    newest already, or ("failed", why). Asks PyPI and downloads 42 MB: as long as that takes, and yt-dlp
+    can be asked meanwhile."""
+    with _deno_lock:
+        try:
+            index = json.loads(fetch(DENO_INDEX))
+            newest, have = index["info"]["version"], deno()
+            if have is not None and number(have[0]) >= number(newest):
+                return "current", have[0]
+            wheel = next((file for file in index["urls"] if file.get("packagetype") == "bdist_wheel"
+                          and file["filename"].endswith(DENO_FOR) and not file.get("yanked")), None)
+            if wheel is None or sys.platform != "win32" or not re.fullmatch(r"\d+(\.\d+)+", newest):
+                return "failed", f"deno {newest} is not there in a form deephack can use"
+            data = fetch(wheel["url"], DENO_LARGEST)
+            if len(data) != wheel["size"] or hashlib.sha256(data).hexdigest() != wheel["digests"]["sha256"]:
+                return "failed", "the download is not what PyPI says it should be"
+            folder = home() / "deno" / newest
+            shutil.rmtree(folder, ignore_errors=True)
+            folder.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:           # the one program, and the licence it comes under
+                inside = {"deno.exe": [n for n in archive.namelist() if n.endswith(".data/scripts/deno.exe")],
+                          "LICENSE": [n for n in archive.namelist() if n.endswith(".dist-info/licenses/LICENSE")]}
+                if len(inside["deno.exe"]) != 1:
+                    shutil.rmtree(folder, ignore_errors=True)
+                    return "failed", f"deno {newest} is not packed as deephack expects"
+                for name, packed in inside.items():
+                    if len(packed) == 1:                     # (94 MB unpacked: straight to the disk)
+                        with archive.open(packed[0]) as source, open(folder / name, "wb") as file:
+                            shutil.copyfileobj(source, file, 1 << 20)
+            del data
+            if not re.match(rf"deno {re.escape(newest)}\b", _says(folder / "deno.exe")):
+                shutil.rmtree(folder, ignore_errors=True)
+                return "failed", f"deno {newest} was fetched but does not run here"
+            with _lock:
+                _save(deno=newest, deno_sha256=wheel["digests"]["sha256"], deno_fetched=time.time())
+            for other in (home() / "deno").iterdir():
+                if other != folder:
+                    shutil.rmtree(other, ignore_errors=True)
+            return "fetched", newest
+        except Exception as error:                           # noqa: BLE001  (the net, PyPI, the disk)
+            return "failed", (str(error).strip() or type(error).__name__).splitlines()[0][:140]
 
 
 # ---------------------------------------------------------------- which one is used
@@ -163,7 +282,7 @@ def search(words: str, most: int) -> list[dict]:
     new to YouTube, `ASKS` times at most. The last answer is the one returned, such as it is."""
     yt_dlp, entries = module(), []
     for _ in range(ASKS):
-        with yt_dlp.YoutubeDL({**QUIET, "extract_flat": True, "skip_download": True}) as ydl:
+        with yt_dlp.YoutubeDL(asking(extract_flat=True, skip_download=True)) as ydl:
             found = ydl.extract_info(f"ytsearch{most}:{words}", download=False) or {}
         entries = [e for e in found.get("entries") or [] if e and e.get("id")]
         if 2 * sum(bool(e.get("channel") or e.get("uploader")) for e in entries) >= len(entries):
@@ -222,8 +341,8 @@ def update() -> tuple[str, str]:
             _save(version=newest, app=__version__, sha256=wheel["digests"]["sha256"], fetched=time.time())
             if _load().version.__version__ != newest:        # it would not load: it is gone again, and ours is back
                 return "failed", f"yt-dlp {newest} was fetched but does not work here"
-            for other in home().iterdir():
-                if other.is_dir() and other != folder:
+            for other in home().iterdir():                   # the copies of before; not deno, nor what yt-dlp keeps
+                if other.is_dir() and other != folder and number(other.name):
                     shutil.rmtree(other, ignore_errors=True)
             return "updated", newest
         except Exception as error:                           # noqa: BLE001  (the net, PyPI, the disk)

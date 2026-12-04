@@ -65,6 +65,8 @@ def _card() -> tuple[QFrame, QVBoxLayout]:
 
 class MainWindow(QMainWindow):
     readerChecked = Signal(str, str)             # how looking for a newer yt-dlp went (ytdlp.update), from its thread
+    runtimeFound = Signal(str, str, str)         # the JavaScript runtime yt-dlp has for YouTube (ytdlp.runtime), likewise
+    runtimeFetched = Signal(str, str)            # how fetching deno went (ytdlp.get_deno), likewise
     updateChecked = Signal(str, object)          # ... and for a newer deephack (update.check)
     updateProgress = Signal(float)               # how much of a newer deephack has been fetched, 0 to 1
     updateStaged = Signal(str)                   # the new version runs and waits for this one to quit (""), or why not
@@ -438,6 +440,25 @@ class MainWindow(QMainWindow):
         ll.addLayout(row)
         self.readerChecked.connect(self._on_reader)
         self._refresh_reader()
+        # ... and the program yt-dlp runs YouTube's own JavaScript in (issue #52)
+        self._runtime_title = _label("JavaScript for YouTube")
+        ll.addWidget(self._runtime_title)
+        ll.addWidget(_label("Links play without it today. yt-dlp says that will end: YouTube is closing the ways to its videos "
+                            "that need none of its JavaScript run. yt-dlp runs it in deno, or in Node 22 or later, when this "
+                            "PC has one, and a link then takes a second longer to start. deephack can fetch deno from PyPI "
+                            "(42 MB) and keep it for yt-dlp alone: a program from the net that deephack then runs.",
+                            "hint", wrap=True))
+        self._runtime_button = QPushButton("Get deno")
+        self._runtime_button.clicked.connect(lambda _=False: self._get_runtime())
+        self._runtime_result = _label("", "hint", wrap=True)
+        row = QHBoxLayout()
+        row.setSpacing(12)
+        row.addWidget(self._runtime_button)
+        row.addWidget(self._runtime_result, 1)
+        ll.addLayout(row)
+        self.runtimeFound.connect(self._on_runtime_found)
+        self.runtimeFetched.connect(self._on_runtime_fetched)
+        self._refresh_runtime()
         cards.addWidget(links)
 
         # what the cooler's screen runs, and the way to the firmware that draws straight from USB
@@ -510,6 +531,38 @@ class MainWindow(QMainWindow):
         self._reader_result.setText({"updated": f"Now using yt-dlp {text}.", "current": f"yt-dlp {text} is the newest."}.get(
             how, f"Could not: {text}"))
         self._refresh_reader()
+
+    # ------------------------------------------------------------ the JavaScript runtime yt-dlp has for YouTube
+    def _say(self, signal, *words) -> None:
+        """From a thread: a signal for this window, if it is still there."""
+        try:
+            signal.emit(*words)
+        except RuntimeError:                     # the window was closed meanwhile
+            pass
+
+    def _refresh_runtime(self) -> None:
+        """Which runtime there is. Finding out runs it for its version: in a thread."""
+        threading.Thread(target=lambda: self._say(self.runtimeFound, *ytdlp.runtime()), daemon=True).start()
+
+    def _on_runtime_found(self, name: str, version: str, whose: str) -> None:
+        said = {"deephack": f"{name} {version} · fetched by deephack", "pc": f"{name} {version} · this PC's own",
+                "old": f"none · this PC's {name} {version} is too old for yt-dlp"}.get(whose, "none on this PC")
+        self._runtime_title.setText(f"JavaScript for YouTube: {said}")
+        self._runtime_button.setText("Look for a newer deno" if whose == "deephack" else "Get deno")
+
+    def _get_runtime(self) -> None:
+        """Fetch deno now. It asks the net and downloads 42 MB: in a thread, and the answer comes as a signal."""
+        self._runtime_button.setEnabled(False)
+        self._runtime_result.setStyleSheet("")
+        self._runtime_result.setText("Fetching deno from PyPI…")
+        threading.Thread(target=lambda: self._say(self.runtimeFetched, *ytdlp.get_deno()), daemon=True).start()
+
+    def _on_runtime_fetched(self, how: str, text: str) -> None:
+        self._runtime_button.setEnabled(True)
+        self._runtime_result.setStyleSheet(f"color: {style.ERR if how == 'failed' else style.OK};")
+        self._runtime_result.setText({"fetched": f"yt-dlp now has deno {text}.", "current": f"deno {text} is the newest."}.get(
+            how, f"Could not: {text}"))
+        self._refresh_runtime()
 
     # ------------------------------------------------------------ a newer deephack
     def _refresh_update(self) -> None:

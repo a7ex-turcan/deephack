@@ -57,8 +57,10 @@ def test_nothing_in_the_app_asks_past_it():
         for line in text.splitlines():
             if "build_opener(" in line:
                 assert "HTTPSHandler(context=net.context())" in line, (path.name, line)
-            if "YoutubeDL(" in line and path.name != "ytdlp.py":
-                assert "YoutubeDL({**ytdlp.QUIET" in line, (path.name, line)
+            if "YoutubeDL(" in line:                         # what yt-dlp is asked with starts from ytdlp.asking(),
+                asking = "YoutubeDL(asking(" if path.name == "ytdlp.py" else "YoutubeDL(ytdlp.asking("     # QUIET in it
+                assert asking in line, (path.name, line)
+    assert ytdlp.asking()["compat_opts"] == ytdlp.QUIET["compat_opts"] == ["no-certifi"]
 
 
 def test_yt_dlp_goes_on_trusting_what_windows_trusts():

@@ -28,7 +28,9 @@ How it works:
 - **Pause, and ten seconds back or forward** (`act`), from the app's buttons or from keys that work in
   any window. A paused video holds its picture and its sound at once; the mode then stops asking for
   frames, so after three seconds the stream is closed like any that nobody looks at, and going on opens
-  it again where it was. A jump opens the video anew at the other place: a second or two for a link.
+  it again where it was. A jump opens the video anew at the other place: a second or two for a link, whose
+  address is not asked for again while it is young (`Kept`; 1.1 to 1.6 s on 4 Dec 2026, where asking
+  YouTube first made it 2.6 to 3.2, and a second more with its JavaScript run).
 
 Not done: the turn that phone videos ask for (one filmed upright plays on its side).
 """
@@ -77,12 +79,16 @@ DECODERS = 4                # threads that decode a video: enough for any that p
 IDLE = 3.0                  # seconds without anybody asking for a frame: the stream is closed
 BEHIND = 0.3                # a frame this late means the reading cannot keep up: the clock is set anew, nothing is skipped
 RETRY = 5.0                 # seconds before a video that would not open is tried again
+ADDRESS_GOOD = 1200.0       # seconds a link's address is used again without asking the site (Kept)
 RETRY_NEXT = 1.0            # ... and before the next one is tried, where there is a next one (`on_error`)
 OPEN_TIMEOUT = (15.0, 15.0)     # seconds to open the address, and to wait for more of it
 # what to ask YouTube for: H.264 when there is one (every ffmpeg decodes it, fast), and no more lines than needed
 FORMATS = "bestvideo[height<={0}][vcodec^=avc1]/bestvideo[height<={0}]/best[height<={0}]/best"
-# ... and with its sound, which YouTube keeps in a stream of its own
-FORMATS_SOUND = ("bestvideo[height<={0}][vcodec^=avc1]+bestaudio/bestvideo[height<={0}]+bestaudio/"
+# ... and with its sound, which YouTube keeps in a stream of its own. In two channels if there is such a one:
+# with a JavaScript runtime yt-dlp has a second of YouTube's player programs, whose best sound is in six.
+SOUND = "bestaudio[audio_channels<=?2]"
+FORMATS_SOUND = (f"bestvideo[height<={{0}}][vcodec^=avc1]+{SOUND}/bestvideo[height<={{0}}]+{SOUND}/"
+                 "bestvideo[height<={0}][vcodec^=avc1]+bestaudio/bestvideo[height<={0}]+bestaudio/"
                  "best[height<={0}]/best")
 LINES = {"fill": 720, "fit": 480}            # on the cooler the whole of deephack took 13 % of a CPU core for the
                                              # first and 10 % for the second
@@ -150,7 +156,7 @@ class LinkError(RuntimeError):
 def _ask(source: str, wanted: str) -> dict:
     """What yt-dlp finds out about a link."""
     yt_dlp = ytdlp.module()                                  # a second to load: only when a link is played
-    with yt_dlp.YoutubeDL({**ytdlp.QUIET, "noplaylist": True, "format": wanted}) as ydl:
+    with yt_dlp.YoutubeDL(ytdlp.asking(noplaylist=True, format=wanted)) as ydl:
         return ydl.extract_info(source, download=False)
 
 
@@ -182,6 +188,30 @@ def resolve(source: str, lines: int = 720, sound: bool = False) -> tuple[str, di
                       (picture_part.get("http_headers") or info.get("http_headers") or {}).items())
     return (picture_part["url"], {**NETWORK, "headers": headers}, info.get("title") or "",
             sound_part["url"] if sound_part else None)
+
+
+class Kept:
+    """`resolve` for a player, with what a link's addresses were found to be used again for some minutes.
+
+    A player asks where its video is at every opening: a jump, the end of a pause, the video's end, the
+    screen coming back from another mode. Asking YouTube takes one to three seconds (the longer with its
+    JavaScript run, ytdlp.py) and the answer is good for hours, so the same one is given again while it
+    is young. `how()` is what else `resolve` is asked with (the lines, the sound): another answer for
+    another `how`. A player calls `forget()` when a video would not open or broke off, since the address
+    may be what was wrong: they expire, and are no good from another network."""
+
+    def __init__(self, resolve, how=tuple, good: float | None = None, clock=time.monotonic):
+        self._resolve, self._how, self._good, self._clock = resolve, how, good, clock
+        self._kept: tuple | None = None                      # (what was asked, when, the answer)
+
+    def __call__(self, source: str) -> tuple:
+        asked, now, kept = (source, *self._how()), self._clock(), self._kept
+        if kept is None or kept[0] != asked or now - kept[1] > (ADDRESS_GOOD if self._good is None else self._good):
+            kept = self._kept = (asked, now, self._resolve(*asked))
+        return kept[2]
+
+    def forget(self) -> None:
+        self._kept = None
 
 
 _graphs: dict[tuple, tuple] = {}             # (width, height, pixel format, fit) -> ffmpeg's filters for such frames
@@ -384,6 +414,9 @@ class Player:
                             self._resume, wait = 0.0, RETRY_NEXT
                         raise
                 except Exception as e:                       # noqa: BLE001  (whatever a site or a file can do wrong)
+                    forget = getattr(self._resolve, "forget", None)
+                    if forget is not None:                   # an address that was kept may be what is wrong (Kept)
+                        forget()
                     self.state, self.error, self.link_failed = "failed", brief(e), isinstance(e, LinkError)
                     until = self._clock() + wait
                     while self._wanted() and not self._skipped and self._clock() < until:
@@ -623,7 +656,8 @@ class Video(Mode):
 
     def _new_player(self, source: str) -> Player:
         lines = LINES.get(self.values["fit"], 720)
-        return self._make_player(source, lambda address: resolve(address, lines, bool(self._player and self._player.sound)))
+        return self._make_player(source, Kept(lambda *asked: resolve(*asked),
+                                              lambda: (lines, bool(self._player and self._player.sound))))
 
     def _level(self) -> float:
         """How loud, 0 to 1, as the setting says. 0: no sound is wanted."""

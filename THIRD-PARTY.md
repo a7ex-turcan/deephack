@@ -33,6 +33,13 @@ yourself from source, see "Releasing" in the README.
 x264 and x265 make videos; deephack only plays them and never calls either. They are in the folder
 because the FFmpeg that PyAV ships is built to load them.
 
+Fetched when you ask for it, and not in the app: deno (MIT, https://deno.com), which runs YouTube's
+JavaScript for yt-dlp. **Settings, YouTube links, Get deno** fetches its package from PyPI
+(https://pypi.org/project/deno/) and keeps the program and its licence in deephack's settings folder.
+With deno or Node on the PC, yt-dlp also fetches the script it solves YouTube's puzzle with from its
+own project (https://github.com/yt-dlp/ejs, Unlicense, with meriyah, ISC, and astring, MIT, inside),
+checks it against the hash it carries, and keeps it in the same folder.
+
 Not in the repository and not in the app: anything of DeepCool's. The direct drawing firmware is made
 on your PC from the firmware file DeepCool's own app installed there; deephack stores only the bytes
 it changes (`deephack/firmware_patch.py`).

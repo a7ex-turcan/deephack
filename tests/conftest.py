@@ -24,6 +24,8 @@ def no_fetched_yt_dlp(monkeypatch, tmp_path_factory):
     empty = tmp_path_factory.getbasetemp() / "no-settings"
     monkeypatch.setattr(ytdlp, "config_dir", lambda: empty)
     monkeypatch.setattr(ytdlp, "_loaded_from", None)
+    # Nor is this PC's deno or Node run to hear its version, which the window does when it is made (#52).
+    monkeypatch.setattr(ytdlp, "_says", lambda program: "")
 
 
 @pytest.fixture(autouse=True)

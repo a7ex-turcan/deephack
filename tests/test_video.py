@@ -112,6 +112,52 @@ def test_a_video_that_will_not_open_is_tried_again(clip, monkeypatch):
     player.stop()
 
 
+def test_a_links_address_is_not_asked_for_at_every_opening(clip, monkeypatch):
+    asked, now, how = [], [100.0], [(480, False)]
+
+    def resolve(source, lines, sound):
+        asked.append((source, lines, sound))
+        return str(clip), {}, f"Answer {len(asked)}", None
+
+    kept = video.Kept(resolve, lambda: how[0], clock=lambda: now[0])
+    assert kept("https://a")[2] == "Answer 1" and kept("https://a")[2] == "Answer 1" and len(asked) == 1
+    now[0] += video.ADDRESS_GOOD - 1
+    assert kept("https://a")[2] == "Answer 1"                # still young
+    now[0] += 2
+    assert kept("https://a")[2] == "Answer 2"                # addresses expire: asked for anew, and that one kept
+    how[0] = (480, True)
+    assert kept("https://a")[2] == "Answer 3" and asked[-1] == ("https://a", 480, True)      # with its sound: another answer
+    assert kept("https://b")[2] == "Answer 4" and kept("https://b")[2] == "Answer 4"         # another link
+    kept.forget()
+    assert kept("https://b")[2] == "Answer 5"
+
+    # A player: one question for a video that is opened three times (a jump, and its end) ...
+    monkeypatch.setattr(video, "RETRY", 0.2)
+    del asked[:]
+    player = Player("https://example.invalid/watch", video.Kept(resolve, lambda: (480, False)))
+    play(player, 0.4)
+    player.seek(1.5)
+    play(player, 1.0)
+    assert player.opened == 3 and len(asked) == 1 and player.state == "playing"
+    player.stop()
+    time.sleep(0.1)
+
+    # ... and a new one after a video that would not open: what was kept may be what is wrong
+    answers = [("no such file.mp4", {}, "Gone", None), (str(clip), {}, "There", None)]
+    del asked[:]
+
+    def changing(source, lines, sound):
+        asked.append(source)
+        return answers[min(len(asked), 2) - 1]
+
+    player = Player("https://example.invalid/watch", video.Kept(changing, lambda: (480, False)))
+    play(player, 0.15)
+    assert player.state == "failed" and len(asked) == 1
+    play(player, 0.8)
+    assert player.state == "playing" and player.title == "There" and len(asked) == 2
+    player.stop()
+
+
 def test_a_link_is_asked_of_yt_dlp_for_a_stream_of_the_right_size(monkeypatch):
     asked = {}
 

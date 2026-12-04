@@ -262,6 +262,174 @@ def test_a_search_answered_without_the_channels_is_asked_again(monkeypatch):
     assert ytdlp.search("anything", 3) == [named]
 
 
+# ---------------------------------------------------------------- a JavaScript runtime for YouTube (issue #52)
+REAL_SAYS = ytdlp._says                 # (conftest puts one in its place that runs nothing)
+DENO_SAYS = "deno {} (stable, release, x86_64-pc-windows-msvc)\nv8 15.0.245.2-rusty\ntypescript 6.0.3\n"
+
+
+def deno_wheel(version: str, program: bytes = b"MZ a program", extra: dict | None = None) -> bytes:
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w") as archive:
+        archive.writestr("deno/__init__.py", "")
+        archive.writestr(f"deno-{version}.data/scripts/deno.exe", program)
+        archive.writestr(f"deno-{version}.dist-info/licenses/LICENSE", "MIT License\n")
+        archive.writestr(f"deno-{version}.dist-info/METADATA", "Name: deno\n")
+        for name, text in (extra or {}).items():
+            archive.writestr(name, text)
+    return data.getvalue()
+
+
+class DenoOnPyPI:
+    """Stands in for the net where deno is fetched: PyPI's list of its files, and the one for Windows."""
+
+    def __init__(self, version: str, data: bytes | None = None, names=("-py3-none-manylinux_2_27_x86_64.whl", "-py3-none-win_amd64.whl")):
+        self.version, self.data, self.names = version, data if data is not None else deno_wheel(version), names
+        self.sha256, self.asked, self.down = hashlib.sha256(self.data).hexdigest(), [], False
+
+    def fetch(self, url: str, largest: int = ytdlp.LARGEST) -> bytes:
+        self.asked.append((url, largest))
+        if self.down:
+            raise OSError("no net")
+        if url == ytdlp.DENO_INDEX:
+            return json.dumps({"info": {"version": self.version}, "urls": [
+                {"packagetype": "bdist_wheel", "filename": f"deno-{self.version}{name}", "url": f"https://files/deno-{self.version}{name}",
+                 "size": len(self.data), "digests": {"sha256": self.sha256}} for name in self.names]}).encode()
+        assert url.endswith("win_amd64.whl"), url
+        return self.data
+
+
+@pytest.fixture
+def runs(monkeypatch):
+    """The programs that "run" in a test, by their names: what each says of its version."""
+    says: dict[str, str] = {}
+    monkeypatch.setattr(ytdlp, "_says", lambda program: next((text for name, text in says.items() if str(program).endswith(name)), ""))
+    return says
+
+
+def test_yt_dlp_is_told_which_runtimes_it_may_use_and_where_to_keep_its_scripts(own):
+    asked = ytdlp.asking(noplaylist=True, format="best")
+    assert asked == {"quiet": True, "no_warnings": True, "compat_opts": ["no-certifi"], "noplaylist": True, "format": "best",
+                     "js_runtimes": {"deno": {}, "node": {}},                        # yt-dlp looks for them by their names
+                     "remote_components": ["ejs:github"],                            # its solver script, from its own project
+                     "cachedir": str(own / "settings" / "yt-dlp" / "cache")}
+    assert ytdlp.asking(quiet=False)["quiet"] is False                               # what a question says of its own counts
+    assert ytdlp.deno() is None and not (own / "settings" / "yt-dlp").exists()       # asking writes nothing
+
+
+def test_deno_is_fetched_checked_and_named_to_yt_dlp(own, monkeypatch, runs):
+    pypi = DenoOnPyPI("2.9.8")
+    monkeypatch.setattr(ytdlp, "fetch", pypi.fetch)
+    runs["deno.exe"] = DENO_SAYS.format("2.9.8")
+    assert ytdlp.get_deno() == ("fetched", "2.9.8")
+    assert pypi.asked == [(ytdlp.DENO_INDEX, ytdlp.LARGEST), ("https://files/deno-2.9.8-py3-none-win_amd64.whl", ytdlp.DENO_LARGEST)]
+    folder = own / "settings" / "yt-dlp" / "deno" / "2.9.8"
+    assert sorted(p.name for p in folder.iterdir()) == ["LICENSE", "deno.exe"]       # the one program and its licence
+    assert (folder / "deno.exe").read_bytes() == b"MZ a program"
+    assert ytdlp.deno() == ("2.9.8", folder / "deno.exe") and ytdlp.runtime() == ("deno", "2.9.8", "deephack")
+    assert ytdlp.asking()["js_runtimes"] == {"deno": {"path": str(folder / "deno.exe")}, "node": {}}
+
+    pypi.asked.clear()
+    assert ytdlp.get_deno() == ("current", "2.9.8") and len(pypi.asked) == 1         # nothing newer: nothing fetched
+
+    newer = DenoOnPyPI("2.10.0")
+    monkeypatch.setattr(ytdlp, "fetch", newer.fetch)
+    runs["deno.exe"] = DENO_SAYS.format("2.10.0")
+    assert ytdlp.get_deno() == ("fetched", "2.10.0")
+    assert [p.name for p in (own / "settings" / "yt-dlp" / "deno").iterdir()] == ["2.10.0"]      # the one before is gone
+
+    ytdlp.module()                                           # a newer yt-dlp leaves deno alone, and what yt-dlp keeps
+    (own / "settings" / "yt-dlp" / "cache" / "challenge-solver").mkdir(parents=True)
+    use(monkeypatch, PyPI("2027.1.15"))
+    assert ytdlp.update() == ("updated", "2027.1.15")
+    use(monkeypatch, PyPI("2027.2.1"))
+    assert ytdlp.update() == ("updated", "2027.2.1")
+    assert sorted(p.name for p in (own / "settings" / "yt-dlp").iterdir()) == ["2027.2.1", "cache", "deno", "state.json"]
+    assert ytdlp.deno() is not None and (own / "settings" / "yt-dlp" / "cache" / "challenge-solver").is_dir()
+
+
+def test_a_deno_that_is_not_what_pypi_names_or_does_not_run_is_not_kept(own, monkeypatch, runs):
+    home = own / "settings" / "yt-dlp"
+    pypi = DenoOnPyPI("2.9.8")
+    monkeypatch.setattr(ytdlp, "fetch", pypi.fetch)
+    pypi.sha256 = "0" * 64                                   # the file is another than the list says
+    assert ytdlp.get_deno() == ("failed", "the download is not what PyPI says it should be")
+    assert ytdlp.deno() is None and not (home / "deno").exists()
+
+    pypi = DenoOnPyPI("2.9.8")                               # whole, and it does not start
+    monkeypatch.setattr(ytdlp, "fetch", pypi.fetch)
+    assert ytdlp.get_deno() == ("failed", "deno 2.9.8 was fetched but does not run here")
+    assert ytdlp.deno() is None and not (home / "deno" / "2.9.8").exists()
+    runs["deno.exe"] = DENO_SAYS.format("2.9.7")             # ... or is another version than it was fetched as
+    assert ytdlp.get_deno()[0] == "failed" and ytdlp.deno() is None
+
+    runs["deno.exe"] = DENO_SAYS.format("2.9.8")
+    none = DenoOnPyPI("2.9.8", names=("-py3-none-manylinux_2_27_x86_64.whl", "-py3-none-macosx_11_0_arm64.whl"))
+    monkeypatch.setattr(ytdlp, "fetch", none.fetch)          # none for Windows
+    assert ytdlp.get_deno() == ("failed", "deno 2.9.8 is not there in a form deephack can use") and len(none.asked) == 1
+    odd = DenoOnPyPI("../2.9.8")                             # a version that is no version names no folder
+    monkeypatch.setattr(ytdlp, "fetch", odd.fetch)
+    assert ytdlp.get_deno()[0] == "failed" and len(odd.asked) == 1 and not (home / "2.9.8").exists()
+    other = DenoOnPyPI("2.9.8", deno_wheel("2.9.8").replace(b"scripts/deno.exe", b"scripts/demo.exe"))
+    monkeypatch.setattr(ytdlp, "fetch", other.fetch)         # packed in another way than today
+    assert ytdlp.get_deno() == ("failed", "deno 2.9.8 is not packed as deephack expects") and ytdlp.deno() is None
+
+    outside = DenoOnPyPI("2.9.8", deno_wheel("2.9.8", extra={"../outside.exe": "x", "deno-2.9.8.data/scripts/other.exe": "x"}))
+    monkeypatch.setattr(ytdlp, "fetch", outside.fetch)       # what else is in it stays in it
+    assert ytdlp.get_deno() == ("fetched", "2.9.8")
+    assert not list(own.rglob("outside.exe")) and not list(own.rglob("other.exe"))
+
+    down = DenoOnPyPI("2.11.0")
+    down.down = True
+    monkeypatch.setattr(ytdlp, "fetch", down.fetch)
+    assert ytdlp.get_deno() == ("failed", "no net") and ytdlp.deno()[0] == "2.9.8"   # the one it has stays
+
+
+def test_the_runtime_this_pc_has_is_named_and_one_too_old_is_said_to_be(own, monkeypatch, runs):
+    on_path: dict[str, str] = {}
+    monkeypatch.setattr(ytdlp.shutil, "which", lambda program: on_path.get(program))
+    assert ytdlp.runtime() == ("", "", "")                                           # none at all
+    on_path["node"], runs["node.exe"] = "C:/Program Files/nodejs/node.exe", "v20.11.1\n"
+    assert ytdlp.runtime() == ("Node", "20.11.1", "old")                             # yt-dlp takes 22 and later
+    runs["node.exe"] = "v22.12.0\n"
+    assert ytdlp.runtime() == ("Node", "22.12.0", "pc")
+    on_path["deno"], runs["deno.exe"] = "C:/Tools/deno.exe", DENO_SAYS.format("2.1.4")
+    assert ytdlp.runtime() == ("Node", "22.12.0", "pc")                              # a deno that is too old, and a Node that is not
+    runs["deno.exe"] = DENO_SAYS.format("2.9.8")
+    assert ytdlp.runtime() == ("deno", "2.9.8", "pc")                                # deno first, as yt-dlp has it
+    runs["deno.exe"] = "something else\n"                                            # found, and not what it is called
+    assert ytdlp.runtime() == ("Node", "22.12.0", "pc")
+
+    assert REAL_SAYS(sys.executable).startswith("Python 3.")                          # a program really asked
+    assert REAL_SAYS(own / "no-such-program.exe") == ""
+
+
+def test_a_link_is_asked_for_with_the_runtimes_named_and_its_sound_in_two_channels(own, monkeypatch):
+    asked = []
+
+    class YoutubeDL:
+        def __init__(self, options):
+            asked.append(options)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            pass
+
+        def extract_info(self, source, download):
+            return {"url": "https://stream/picture", "title": "A film", "vcodec": "avc1"}
+
+    monkeypatch.setattr(ytdlp, "module", lambda: type("yt", (), {"YoutubeDL": YoutubeDL}))
+    video.resolve("https://www.youtube.com/watch?v=abc", 720, sound=True)
+    video.resolve("https://www.youtube.com/watch?v=abc", 480)
+    assert all(a["js_runtimes"] == {"deno": {}, "node": {}} and a["remote_components"] == ["ejs:github"] and a["quiet"] for a in asked)
+    with_sound, without = (a["format"] for a in asked)
+    # two channels first: with a runtime YouTube's best sound is in six
+    assert with_sound.startswith("bestvideo[height<=720][vcodec^=avc1]+bestaudio[audio_channels<=?2]/")
+    assert "bestvideo[height<=720]+bestaudio/" in with_sound and with_sound.endswith("/best[height<=720]/best")
+    assert without == "bestvideo[height<=480][vcodec^=avc1]/bestvideo[height<=480]/best[height<=480]/best"
+
+
 def test_the_packaged_app_can_see_that_yt_dlp_is_needed():
     """PyInstaller packs what it sees imported. When yt-dlp was only asked for by its name as a text,
     deephack.exe was built without it, started fine, and could not play one link."""
@@ -272,3 +440,4 @@ def test_the_packaged_app_can_see_that_yt_dlp_is_needed():
     spec = root.parent / "packaging" / "deephack.spec"
     if spec.is_file():                                       # not in an installed copy
         assert 'hidden += ["yt_dlp"]' in spec.read_text(encoding="utf8")
+        assert 'collect_data_files("yt_dlp")' in spec.read_text(encoding="utf8")     # its solver script is a file, not a module

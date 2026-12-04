@@ -18,6 +18,7 @@ for package in ("libusb_package",          # carries libusb's DLL as a data file
 hidden += collect_submodules("winrt")      # namespace packages of compiled modules, imported inside functions
 hidden += ["yt_dlp"]                       # deephack/ytdlp.py imports it; said here too, so that it cannot go missing
 datas += copy_metadata("yt-dlp")           # its version, for the Settings page (deephack/ytdlp.py), without loading it
+datas += collect_data_files("yt_dlp")      # the script it solves YouTube's JavaScript puzzle with, where it has a runtime
 datas += collect_data_files("certifi")      # certifi.where() must find cacert.pem in the frozen app
 
 a = Analysis(

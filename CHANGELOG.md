@@ -10,6 +10,12 @@ Settings; a newer one is offered there when the cooler has an older one.
 
 ## Unreleased
 
+- **YouTube links: ready for the day YouTube wants its JavaScript run.** yt-dlp says the way links
+  play today will end, and that it then needs deno or Node 22 next to it. deephack now tells yt-dlp to
+  use the one your PC has, and **Settings, YouTube links, Get deno** fetches deno for it (42 MB, from
+  PyPI) if you want one. With one, a link takes a second longer to start. Without, all is as it was.
+- **Video: a jump is a second quicker.** Ten seconds back or forward, the end of a pause and a video
+  that starts again no longer ask YouTube where the video is: the answer is kept for twenty minutes.
 - **Sports: ten minutes of highlights after an NBA game, not twenty-five.** For some games the NBA's
   own channel has only "extended" highlights of 25 to 29 minutes now, and the mode played those. The
   ten to thirteen minutes of another verified channel come first; the long ones are played when
