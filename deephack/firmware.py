@@ -178,7 +178,7 @@ def check_image(image: bytes) -> None:
     stack, reset = struct.unpack_from("<II", image, 0)
     if stack not in RAM or not reset & 1 or not APP_BASE <= reset < APP_BASE + len(image):
         raise ValueError(f"no vector table at the start (stack {stack:#x}, reset {reset:#x})")
-    eaten = [at for at in range(0, len(image), 64) if image[at:at + 2] == b"\xaa\x2e"]
+    eaten = device.command_packets(image)
     if eaten:
         raise ValueError(f"the packet at {eaten[0]:#x} starts AA 2E: the firmware would take it for a command")
 

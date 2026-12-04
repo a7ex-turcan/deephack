@@ -388,6 +388,14 @@ What was needed to know for it, all seen in the emulator:
   real command sent after an upload's header (`21` was tried) is answered and its 48 bytes are counted
   as the file's.
 
+  The same with a picture (4 Dec 2026, in the emulator: a still of 108 KB with one such packet). It was
+  stored whole, and the command after it read `55 2E 00 …` where its own answer belonged; its own answer
+  was read by the command after that, and so on, every command the answer of the one before. One JPEG of
+  30 KB in 140 has such a packet. deephack sends none (issue #21): `device.encode_jpeg` encodes a
+  picture that has one again a quality lower, which moves every byte of it, and the uploads refuse a
+  file that has one (`device.command_packets`). Not tried on a cooler, where the unasked answer may as
+  well be lost when the next one is written: nothing of the kind was ever noticed there.
+
 #### Version 3: a part of the picture
 
 *Written in the emulator and flashed to the cooler on 23 Nov 2026: see "Version 3 on the cooler" at

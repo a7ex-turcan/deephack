@@ -49,6 +49,48 @@ def test_it_catches_an_unfinished_upload(cooler):
     assert any("before dcldfinish" in v for v in _violations(cooler, unfinished))
 
 
+def test_no_picture_is_sent_with_a_packet_that_starts_as_a_command_does(cooler):
+    """Issue #21. The firmware looks at the first two bytes of every packet, in the middle of a file too:
+    one that starts AA 2E is the file's and is answered as a command as well, and that answer is what the
+    next command reads. One JPEG of 30 KB in 140 has such a packet."""
+    from cooler import FINISH, answered_picture
+
+    picture, raw = answered_picture()
+    at = device.command_packets(raw)
+    assert at and all(a % 64 == 0 and raw[a:a + 2] == b"\xaa\x2e" for a in at)
+    assert device.command_packets(b"\x00\xaa\x2e" + bytes(61) + b"\xaa\x2e" + bytes(70)) == [64]      # only where a packet begins
+    assert device.command_packets(JPEG) == [] and device.command_packets(b"") == []
+
+    with device.Mystique() as m:                            # sent all the same, as the driver did until now
+        m.command(device.CMD_START_DOWNLOAD)
+        m.dev.write(1, device.upload_header("a" * 32, raw), 1000)
+        for start in range(0, len(raw), 64):
+            m.dev.write(1, raw[start:start + 64], 1000)
+        m.dev.write(1, FINISH, 1000)
+        assert cooler.stills[-1][1] == raw                  # it arrives whole
+        with pytest.raises(RuntimeError, match="unexpected reply to cmd 0x12: 552e00"):
+            m.uuid()                                        # and the next command gets the answer to that packet
+    assert sum("starts AA 2E" in v for v in cooler.violations) == len(at)
+    cooler.violations.clear()
+    cooler._replies[0x81].clear()
+
+    with device.Mystique() as m:
+        stored = len(cooler.stills)
+        with pytest.raises(ValueError, match="AA 2E"):      # the driver refuses one, before it says anything to the cooler
+            m.upload_jpeg("b" * 32, raw)
+        with pytest.raises(ValueError, match="AA 2E"):
+            m.upload_gif("c" * 32, [JPEG, raw], 1000)
+        assert m.uuid() == cooler.uuid and len(cooler.stills) == stored and not cooler.gifs
+        good = device.encode_jpeg(picture)                  # and the pictures deephack makes have none
+        assert good != raw and device.command_packets(good) == []
+        m.upload_jpeg("b" * 32, good)
+        assert m.uuid() == cooler.uuid and cooler.stills[-1][1] == good
+    again = Image.open(io.BytesIO(good))
+    assert again.size == (480, 640) and not again.info.get("progressive")
+    drawn = device.encode_jpeg(picture, tuned=True)         # one that is drawn is made the same way
+    assert device.command_packets(drawn) == []
+
+
 def test_a_failed_upload_header_is_called_off_and_the_next_upload_works(cooler, monkeypatch):
     real_write = cooler.write
     failed = [False]

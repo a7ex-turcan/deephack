@@ -14,6 +14,10 @@ Settings; a newer one is offered there when the cooler has an older one.
   own channel has only "extended" highlights of 25 to 29 minutes now, and the mode played those. The
   ten to thirteen minutes of another verified channel come first; the long ones are played when
   nobody has the game in a quarter of an hour or less.
+- **Stored pictures: none that the cooler takes for a command.** About one stored picture in 140 had
+  two bytes in a place where the cooler's firmware reads them as the start of a command. The picture
+  arrived whole, but the firmware answered, and the app's next command read that answer in place of
+  its own. Seen in the emulator only. deephack makes no such picture any more.
 
 ## 0.23.1 (2026-12-04)
 

@@ -214,6 +214,45 @@ def test_a_picture_upload_that_breaks_off_is_called_off_by_the_driver():
     assert after.pop(f"gif/000_{'4' * 32}/config.cfg") and after == still | whole
 
 
+def test_a_picture_one_of_whose_packets_starts_as_a_command_does():
+    """Issue #21 with the firmware itself, and a picture where 24 Nov had an update: the packet that starts
+    AA 2E is counted as the file's, which arrives whole, and is answered as a command the firmware does not
+    know as well. The next command reads that answer in place of its own. The driver sends no such file,
+    and the encoder makes none."""
+    from cooler import answered_picture
+
+    picture, raw = answered_picture()
+    cooler = bench.EmulatedCooler()
+    driver = cooler.driver()
+    driver.set_mode(device.MODE_MOTION)
+
+    def card() -> dict:
+        return {name.lower(): content for name, content in cooler.files().items()}
+
+    with pytest.raises(ValueError, match="AA 2E"):
+        driver.upload_jpeg("1" * 32, raw)
+    assert driver.uuid() is not None and card() == {}               # nothing of it was sent
+
+    driver.command(device.CMD_START_DOWNLOAD)                        # sent all the same, as the driver did before
+    driver.dev.write(1, device.upload_header("1" * 32, raw))
+    for at in range(0, len(raw), 64):
+        driver.dev.write(1, raw[at:at + 64])
+    driver.dev.write(1, firmware.FINISH)
+    cooler.run_for(1.0)
+    first = {f"img/000_{'1' * 32}/angle_0.jpg": raw}
+    assert card() == first
+    with pytest.raises(RuntimeError, match="unexpected reply to cmd 0x12: 552e00"):
+        driver.uuid()
+    assert bytes(driver.dev.read(0x81, 64, 50))[:3] == bytes([0x55, 0x2E, device.CMD_GET_UUID])      # its own, one late
+
+    good = device.encode_jpeg(picture)
+    assert good != raw and device.command_packets(good) == []
+    driver.upload_jpeg("2" * 32, good)
+    cooler.run_for(1.0)
+    assert card() == first | {f"img/001_{'2' * 32}/angle_0.jpg": good}
+    assert driver.uuid() is not None
+
+
 def test_an_animation_sent_under_an_id_that_is_there_keeps_the_first_ones_pace():
     """Issues #66 and #67, with the firmware itself. It writes an animation's frame count and loop time
     (config.cfg, and its list in memory) when it makes the folder; for an id whose folder is there it

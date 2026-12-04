@@ -9,6 +9,7 @@ that leaves any violation behind.
 from __future__ import annotations
 
 import io
+import random
 import struct
 
 import usb.core
@@ -28,6 +29,19 @@ BUFFERS = 0x2000_F004                   # the patch's three buffers
 WAIT_BEGINS = 2                         # the wait begins a moment after 0F: this many looks at it see 0 first
 GIVEN_UP = 2.0                          # seconds after "go ahead" at which the patch gives a frame up
 LATE_DROPPED = 17                       # the version of the patch that throws away what comes of the frame after that
+
+
+def answered_picture() -> tuple[Image.Image, bytes]:
+    """A picture whose JPEG, as Pillow writes it at the quality of a stored one, has a packet that starts as
+    a command does (AA 2E), and that JPEG: what issue #21 is about. One in forty of these is one."""
+    for seed in range(4000):
+        small = Image.frombytes("RGB", (60, 80), random.Random(seed).randbytes(60 * 80 * 3))
+        picture = small.resize((device.WIDTH, device.HEIGHT), Image.BICUBIC)
+        buf = io.BytesIO()
+        picture.save(buf, "JPEG", quality=92, subsampling="4:2:0", progressive=False)
+        if device.command_packets(buf.getvalue()):
+            return picture, buf.getvalue()
+    raise AssertionError("no picture with such a packet among 4000")
 NO_EFFECT = {0x05, 0x06, 0x0B, 0x0C, 0x0D, 0x0E, 0x10, 0x11, 0x15, 0x16, 0x17}   # answered, nothing to model
 
 
@@ -361,6 +375,9 @@ class CoolerModel:
         else:
             cur = up["current"]
             cur["data"] += data
+            if data[:2] == b"\xaa\x2e":                     # the file's, and answered as a command nobody knows as well
+                self._reply(1, 0, known=False)              # (issue #21, seen in the emulator)
+                self._violate("a packet of an upload's data starts AA 2E: the firmware answers it as a command")
             if len(cur["data"]) > cur["size"]:
                 self._violate("more upload data than the header announced")
             if len(cur["data"]) >= cur["size"]:

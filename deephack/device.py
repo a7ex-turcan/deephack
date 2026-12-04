@@ -327,8 +327,7 @@ class Mystique:
 
     def upload_jpeg(self, file_id: str, jpeg: bytes) -> None:
         """Store a 480x640 baseline JPEG under file_id (overwrites if the id already exists)."""
-        if jpeg[:2] != b"\xff\xd8" or jpeg[-2:] != b"\xff\xd9":
-            raise ValueError("not a JPEG")
+        check_stored(jpeg)
         # Build the header before announcing an upload: invalid ids must not leave the cooler waiting.
         header = upload_header(file_id, jpeg)
         self.make_room()
@@ -348,8 +347,7 @@ class Mystique:
         # not strand the cooler midway through an animation.
         files = []
         for i, jpeg in enumerate(frames):
-            if jpeg[:2] != b"\xff\xd8" or jpeg[-2:] != b"\xff\xd9":
-                raise ValueError("not a JPEG")
+            check_stored(jpeg)
             header = upload_header(file_id, jpeg, FILE_GIF, len(frames), duration_ms, i)
             files.append((header, jpeg))
 
@@ -628,6 +626,9 @@ def jpeg_size(data: bytes) -> tuple[int, int] | None:
     return None
 
 
+AGAIN = 8                # qualities tried for a JPEG none of whose packets starts as a command does (encode_jpeg)
+
+
 def encode_jpeg(image, quality: int = 92, part: bool = False, tuned: bool = False) -> bytes:
     """Encode a PIL image the way the official app does: 480x640, baseline, 4:2:0, default Huffman tables.
     `part`: the image is a part of the picture and keeps its size (see Mystique.draw_jpeg).
@@ -637,14 +638,48 @@ def encode_jpeg(image, quality: int = 92, part: bool = False, tuned: bool = Fals
     screen (which is 2 KB then, not 5.4). The cooler's decoder is programmed from the file's tables, and
     gives byte for byte the same frame buffer for either (read back from the cooler for 21 pictures at
     several qualities and ten parts, 24 Nov 2026). It costs half a millisecond more to encode. For
-    pictures that are drawn; what is stored on the cooler stays as DeepCool's app would write it."""
+    pictures that are drawn; what is stored on the cooler stays as DeepCool's app would write it.
+
+    No packet of what comes back starts as a command does (command_packets): a picture that has one is
+    encoded again a quality lower, which moves every byte of it."""
     from PIL import Image
 
     if image.size != (WIDTH, HEIGHT) and not part:
         image = image.resize((WIDTH, HEIGHT), Image.LANCZOS)
-    buf = io.BytesIO()
-    image.convert("RGB").save(buf, "JPEG", quality=quality, subsampling="4:2:0", optimize=tuned, progressive=False)
+    image = image.convert("RGB")
+    for lower in range(AGAIN):                   # one picture in 140 of 30 KB, as it is first encoded (command_packets)
+        buf = io.BytesIO()
+        image.save(buf, "JPEG", quality=max(1, quality - lower), subsampling="4:2:0", optimize=tuned, progressive=False)
+        if not command_packets(buf.getvalue()):
+            break
     return buf.getvalue()
+
+
+def command_packets(data: bytes) -> list[int]:
+    """Where in `data`, sent 64 bytes at a time, the packets begin that start as a command does (AA 2E).
+
+    The firmware looks at the first two bytes of every packet on endpoint 1, during an upload too. Such a
+    packet of a file is counted as the file's, which arrives whole, and it is answered as a command the
+    firmware does not know as well: 48 bytes that nobody asked for, which the next command's reader gets
+    in place of its own answer, and every command after it the answer of the one before (issue #21; seen
+    in the emulator with an update and with a picture, not tried on a cooler). So no file is sent that
+    has one: encode_jpeg makes none, and the uploads refuse one."""
+    found, at = [], data.find(b"\xaa\x2e")
+    while at >= 0:
+        if at % 64 == 0:
+            found.append(at)
+        at = data.find(b"\xaa\x2e", at + 1)
+    return found
+
+
+def check_stored(jpeg: bytes) -> None:
+    """Refuse what cannot be stored on the cooler as a picture, before anything of it is sent."""
+    if jpeg[:2] != b"\xff\xd8" or jpeg[-2:] != b"\xff\xd9":
+        raise ValueError("not a JPEG")
+    at = command_packets(jpeg)
+    if at:
+        raise ValueError(f"the packet at {at[0]:#x} starts AA 2E: the firmware would answer it as a command "
+                         "(a JPEG from encode_jpeg has none)")
 
 
 def _main() -> int:
