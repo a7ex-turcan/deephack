@@ -875,7 +875,24 @@ in has depended on where the code lies (see "Version 9").
 
 The same in the emulator with version 17: every late packet taken, endpoint 1 armed all along, nothing
 of the frame shown, the next command answered, an upload stored and shown, and a frame drawn after it
-(`test_the_rest_of_a_frame_that_comes_late_is_thrown_away`). **Not on the cooler yet.**
+(`test_the_rest_of_a_frame_that_comes_late_is_thrown_away`).
+
+**On the cooler** (4 Dec 2026, the one this was seen on). A script asks for a frame of 8369 bytes, sends
+640 of them, waits, sends the rest in one write, then a command, then another frame:
+
+```
+version 16, 2.2 s:  the rest: 64 of 7729 bytes taken, the write gave up after 2 s | the command: no answer
+version 17, 2.2 s:  the rest: all 7729 taken at once | the command: answered | 640 received, nothing shown
+                    of it | the next frame shown            (three times)
+version 17, 5 s:    the same
+version 17, 1.5 s:  the rest taken, the frame whole (8369 received) and shown: it was in time
+```
+
+So the cause is what the emulator said it was: with 16 the cooler was silent from there on, as on the
+morning it was found, until Windows started it anew (below). Then flashed to 17 with
+`tools/fw/flash.py`: off the bus half a second after the last byte, back at 11.8 s, answering as
+version 17. Frames of 26 to 90 KB come in at 997 KB a second (`tools/drawbench.py`; 33.3 frames a
+second of 26.5 KB), which is the bus: the routine that was added took nothing of it.
 
 **For coolers that keep an older patch** the driver looks at the time (`Mystique.draw_jpeg`). A frame
 it gets to more than a second after it asked is not sent: the cooler is left alone until 2.1 s after
@@ -892,10 +909,13 @@ cooler was not found and the cable was to be checked.
 **Getting it back.** `pnputil /restart-device "USB\VID_3633&PID_0009\<the cooler's serial number>"` in
 an administrator's terminal was enough, on the cooler this was seen on, with the app running and
 trying every few seconds: Windows stops the device and starts it again, the cooler is configured anew,
-and the app drew again by itself. No restart of the PC, and the cooler was not switched off. The window's "Restart the cooler" does the same (`device.restart_in_windows`: the cooler's name is
+and the app drew again by itself. No restart of the PC, and the cooler was not switched off.
+
+The window's "Restart the cooler" does the same (`device.restart_in_windows`: the cooler's name is
 asked of Windows, pnputil is run with an administrator's rights, for which Windows asks, and the engine
-leaves the cooler alone until pnputil is done). The button has not been pressed on a cooler that was
-silent yet: what was, is the command it runs.
+leaves the cooler alone until pnputil is done). Pressed on the cooler that was made silent on purpose
+with version 16 (above): Windows started the device, and the app had its video's decoder running two
+seconds later. The first time, by hand, it was one second.
 
 Not known: what held the PC up for two seconds in the middle of a frame.
 
