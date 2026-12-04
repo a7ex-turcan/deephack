@@ -81,6 +81,24 @@ def test_the_whole_game_before_its_last_minutes_and_the_nbas_own_before_anybodys
     assert highlights.days(date(2026, 3, 5)) == ("march 5 2026", "mar 5 2026")
 
 
+def test_the_nbas_extended_half_hour_is_taken_when_nobody_has_the_game_in_less():
+    """Issue #81: the NBA's own whole games are "EXTENDED" ones of 25 to 29 minutes now, for few games."""
+    extended = Candidate("x", "EXTENDED: CELTICS at WARRIORS | FULL GAME HIGHLIGHTS | November 22, 2026", "NBA", 27 * 60, 900_000, True)
+    brasil = Candidate("b", "Boston Celtics vs Golden State Warriors | Full Game Highlights | November 22, 2026", "NBA Brasil", 788, 40_000, True)
+    assert judge(extended, GAME) > max(judge(WHOLE, GAME), judge(brasil, GAME))    # the league's own: by its points it was the one
+    assert pick([extended, WHOLE], GAME) is WHOLE                  # ten minutes of another verified channel
+    assert pick([WHOLE, brasil, extended], GAME) is brasil         # the best of those that are short, as before
+    assert pick([extended, OFFICIAL, WHOLE], GAME) is OFFICIAL     # the league's own ten minutes, when it has them
+    assert pick([extended, TEAMS_OWN], GAME) is TEAMS_OWN          # two minutes that are called the whole game's as well
+    assert pick([ENDING, extended], GAME) is extended              # but a whole game before its last minutes, however long
+    assert pick([extended], GAME) is extended
+    quarter = replace(extended, seconds=highlights.LONG)           # a quarter of an hour is not too long
+    assert pick([quarter, WHOLE], GAME) is quarter
+    # the NFL's own are up to nineteen minutes and nobody else's count: no such rule there
+    teams = Candidate("t", "Jets vs Dolphins Game Highlights | 2026 NFL Season Week 12", "Miami Dolphins", 300, 1, True)
+    assert NFLS.seconds > highlights.LONG and pick([teams, NFLS], JETS) is NFLS
+
+
 def test_which_video_and_whether_it_was_played_is_kept(tmp_path):
     seen = Seen(tmp_path / "seen.json")
     assert seen.get("2026-11-22:BOS@GS") == {}

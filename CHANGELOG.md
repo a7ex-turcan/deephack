@@ -8,6 +8,13 @@ the release is cut.
 "Patch" is the direct drawing patch for the cooler's firmware. The app carries it and installs it from
 Settings; a newer one is offered there when the cooler has an older one.
 
+## Unreleased
+
+- **Sports: ten minutes of highlights after an NBA game, not twenty-five.** For some games the NBA's
+  own channel has only "extended" highlights of 25 to 29 minutes now, and the mode played those. The
+  ten to thirteen minutes of another verified channel come first; the long ones are played when
+  nobody has the game in a quarter of an hour or less.
+
 ## 0.23.1 (2026-12-04)
 
 - **A screen that froze for good.** With the direct drawing firmware, a PC that was held up for two

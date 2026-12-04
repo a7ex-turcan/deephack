@@ -20,6 +20,9 @@ found, every one the right game and every one ten minutes of the whole game (36 
 another); two and a half seconds a game. The search does not answer the same way twice: the four that
 were missed were found in another run, so the mode asks again every ten minutes. An earlier rule let
 through somebody watching the highlights ("FlightReacts To ..."), which the words now keep out.
+Since the end of November the whole games its own channel does post are "EXTENDED" ones of 25 to 29
+minutes (issue #81). Ten to thirteen minutes of another verified channel come before those: the
+league's half hour is taken when nobody has the game in a quarter of an hour or less.
 
 **The NHL** (issue #75). Its own channel has every game, ten minutes of it, titled "Flyers vs. Maple Leafs
 | NHL Highlights | Nov 30, 2026"; Sportsnet has the same games under "NHL Highlights | Flyers vs. Maple
@@ -103,6 +106,7 @@ TWO_WORDS = ("Trail Blazers", "Golden Knights", "Maple Leafs", "Red Wings", "Blu
 # what a team is also called in a title
 OTHER_NAMES = {"Trail Blazers": ("blazers",), "76ers": ("sixers",), "Golden Knights": ("knights",)}
 ROUNDS = {1: "wild card", 2: "divisional", 3: "championship"}       # the NFL's playoffs, by the feed's number for their week
+LONG = 15 * 60           # "extended highlights" are longer than this, and are taken when there are no shorter ones
 
 
 @dataclass(frozen=True)
@@ -115,7 +119,9 @@ class Rules:
                                                # (plain); None: any channel YouTube has verified
     whole: tuple[str, ...] = ("game highlights",)      # what a whole game's highlights are called
     weeks: bool = False                        # a title names the season and the week, and not the day
-    football: str = ""                         # football (soccer), which has rules of its own (judge_match): what the
+    extended: bool = False                     # the league's own may be "extended" ones of half an hour while others
+                                               # have the game in ten minutes: those others first (pick)
+    football: str = ""                       # football (soccer), which has rules of its own (judge_match): what the
                                                # league is called when YouTube is asked ("Premier League")
 
 
@@ -124,7 +130,7 @@ def _football(name: str, own: str = "", handle: str = "") -> Rules:
 
 
 RULES = {
-    "nba": Rules("nba", "@NBA", 3.0, None),
+    "nba": Rules("nba", "@NBA", 3.0, None, extended=True),
     "nhl": Rules("nhl", "@NHL", 6.0, ("sportsnet",), ("game highlights", "nhl highlights")),
     "nfl": Rules("nfl", "@NFL", 6.0, weeks=True),
     # football: the league's own channel where it has every match, and always the two clubs' own
@@ -151,8 +157,7 @@ NOT_A_MATCH = ("react", "preview", "prediction", "press conference", "training",
                "eafc", "refcam", "pre match", "prematch", "interview", "fan cam", "watchalong", "podcast", "top 5", "top 10",
                "all goals of", "best goals", "through the years", "archive", "tunnel", "behind the scenes", " inside ", "your seat")
 SCORE = re.compile(r"(?<![\d/])(\d{1,2})\s*[-–:]\s*(\d{1,2})(?![\d/])")      # "2-1", "2 - 1", "2:1"; not a part of a date
-LONG_MATCH = 15 * 60     # football: "extended highlights" of twenty minutes are taken when there are no others
-LOOKS = 5                # football: how many videos are looked at for the day they were put up, at most
+LOOKS = 5               # football: how many videos are looked at for the day they were put up, at most
 BEFORE, AFTER = 1, 4     # ... which is from the day before the match (as it is counted in the United States) to four after
 
 
@@ -265,7 +270,7 @@ def judge_match(candidate: Candidate, game: Played, rules: Rules) -> float | Non
     if not any(word in its for word in SUMMARY) and not (league and scores):
         return None                    # (a league's own may say the score and no more: "ANGERS SCO - RC LENS (2-5)")
     return (6.0 * league + 1.0 * club + 2.0 * min(candidate.seconds, 600) / 600 + 1.0 * bool(scores)
-            - 3.0 * (candidate.seconds > LONG_MATCH))      # ten minutes before two, and those before twenty
+            - 3.0 * (candidate.seconds > LONG))            # ten minutes before two, and those before twenty
 
 
 def judge(candidate: Candidate, game: Played) -> float | None:
@@ -285,9 +290,14 @@ def judge(candidate: Candidate, game: Played) -> float | None:
         return None
     if any(word in its for word in NOT_IT) or "highlight" not in its and "ending" not in its:
         return None
-    whole = any(words in its for words in rules.whole)
-    return (5.0 * whole + rules.weight * (channel == rules.own) + 1.5 * (channel in (rules.others or ())) + 1.0 * own
-            + 2.0 * min(candidate.seconds, 600) / 600)
+    return (5.0 * whole_game(candidate, rules) + rules.weight * (channel == rules.own) + 1.5 * (channel in (rules.others or ()))
+            + 1.0 * own + 2.0 * min(candidate.seconds, 600) / 600)
+
+
+def whole_game(candidate: Candidate, rules: Rules) -> bool:
+    """Its title calls it a whole game's highlights, and not one team's or the last minutes."""
+    its = f" {plain(candidate.title)} "
+    return any(words in its for words in rules.whole)
 
 
 def questions(game: Played) -> tuple[str, ...]:
@@ -364,7 +374,11 @@ def pick(candidates: list[Candidate], game: Played, whose=None, look=None) -> Ca
     """The best of the candidates that pass, or None. `whose` is asked about a video the league seems to
     have posted together with somebody ("NFL and Raiders"), if it would be the game's as the league's own
     (at most two of them): the search does not say that such a video's channel is verified. `look`: for
-    football, which is picked by the day a video was put up as well (pick_match)."""
+    football, which is picked by the day a video was put up as well (pick_match).
+
+    The NBA (`Rules.extended`, issue #81): a whole game's highlights of a quarter of an hour or less come
+    before every other video, the league's own "EXTENDED" 25 to 29 minutes included. Those are taken when
+    nobody has the game in less, and still before one team's highlights or the last minutes."""
     rules, looked = RULES.get(game.league), 0
     if rules is not None and rules.football:
         return pick_match(candidates, game, look)
@@ -381,6 +395,8 @@ def pick(candidates: list[Candidate], game: Played, whose=None, look=None) -> Ca
                 pass
     judged = [(score, candidate.views, candidate) for candidate in candidates
               if (score := judge(candidate, game)) is not None]
+    if rules is not None and rules.extended:               # a whole game in a quarter of an hour or less, if anybody has it
+        judged = [j for j in judged if j[2].seconds <= LONG and whole_game(j[2], rules)] or judged
     return max(judged, key=lambda j: j[:2])[2] if judged else None
 
 
