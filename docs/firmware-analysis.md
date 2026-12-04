@@ -849,7 +849,8 @@ stock handler does with it what it does with any packet that is no command: it l
 for the upload loop and arms the endpoint when that loop has taken it (see "The USB device
 controller"). No upload was running. The endpoint stayed unarmed, the host was held off with NAKs for
 good, and only what arms the endpoint without a packet from it was left: a reset of the bus or "set
-configuration", which is a restart of the PC.
+configuration", which come when Windows starts the device: at a restart of the PC, and when Windows is
+told to start the device again (see "Getting it back" below).
 
 In the emulator, with the image of version 16 as the app flashes it: a frame of 8380 bytes begun, 640
 of them sent, 2.2 s without a packet, then the rest in one write.
@@ -885,12 +886,18 @@ and needs version 17. A write that sent only a part of a frame is an error now (
 when the time runs out after some bytes), and so is one that ended later than the cooler waits.
 
 And a cooler that is on USB, opens, and answers nothing twice in a row is "silent" to the engine, not
-"missing": the window says that it does not answer and that the PC is to be restarted, where it said
-that the cooler was not found and the cable was to be checked.
+"missing": the window says that it does not answer and what brings it back, where it said that the
+cooler was not found and the cable was to be checked.
 
-Not known: what held the PC up for two seconds in the middle of a frame, and whether Windows starting
-the device anew (`pnputil /restart-device`, as an administrator) arms the endpoint as a restart of the
-PC does.
+**Getting it back.** `pnputil /restart-device "USB\VID_3633&PID_0009\<the cooler's serial number>"` in
+an administrator's terminal was enough, on the cooler this was seen on, with the app running and
+trying every few seconds: Windows stops the device and starts it again, the cooler is configured anew,
+and the app drew again by itself. No restart of the PC, and the cooler was not switched off. The window's "Restart the cooler" does the same (`device.restart_in_windows`: the cooler's name is
+asked of Windows, pnputil is run with an administrator's rights, for which Windows asks, and the engine
+leaves the cooler alone until pnputil is done). The button has not been pressed on a cooler that was
+silent yet: what was, is the command it runs.
+
+Not known: what held the PC up for two seconds in the middle of a frame.
 
 #### On the cooler
 

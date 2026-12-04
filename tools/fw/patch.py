@@ -170,7 +170,7 @@ CHANGES = {
     14: "a packet is copied by the firmware's own memcpy and the frame's sum is checked in the main loop, not byte by byte in the USB interrupt",
     15: "the three buffers go back to the heap when an upload is announced, or when asked: an upload needs 2 MiB of it in one piece",
     16: "the 14 lights on the pump head take their colours from the host and fade to them, sixty steps a second",
-    17: "the rest of a frame that comes after the frame was given up is thrown away: it shut the cooler to every command and picture until the PC was restarted (#83)",
+    17: "the rest of a frame that comes after the frame was given up is thrown away: it shut the cooler to every command and picture until Windows started it anew (#83)",
 }
 STATE_SIZE = 208                            # bytes of the patch's RAM (see the layout above SOURCE)
 TIMEOUT_MS = 2000

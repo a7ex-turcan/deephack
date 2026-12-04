@@ -1,4 +1,6 @@
 """Protocol encoding checked against packets captured from the official DeepCool app."""
+import sys
+
 import pytest
 
 from deephack import device
@@ -57,3 +59,41 @@ def test_encode_jpeg_is_what_the_firmware_expects():
     assert im.size == (device.WIDTH, device.HEIGHT)
     assert not im.info.get("progressive")
     assert [layer[1:3] for layer in im.layer] == [(2, 2), (1, 1), (1, 1)]  # 4:2:0
+
+
+def test_windows_is_asked_to_start_the_cooler_anew_by_its_own_name(monkeypatch):
+    """What brought back a cooler that answered nothing (#83): `pnputil /restart-device` with the cooler's
+    name in Windows, as an administrator. Windows' own pnputil by its whole path, and the name in quotes."""
+    ran, answers = [], [0]
+    name = "USB\\VID_3633&PID_0009\\0123456789ABCDEF"
+
+    def elevated(program, arguments, wait):
+        ran.append((program, arguments))
+        return answers[0]
+
+    monkeypatch.setattr(device, "instance_ids", lambda: [name])
+    monkeypatch.setattr(device, "_elevated", elevated)
+    assert device.restart_in_windows() is True
+    program, arguments = ran[0]
+    assert program.lower().endswith("\\system32\\pnputil.exe") and arguments == f'/restart-device "{name}"'
+    for answer in (None, 1, 3010):                           # the answer was no; pnputil could not; "restart the PC"
+        answers[0] = answer
+        assert device.restart_in_windows() is False, answer
+    monkeypatch.setattr(device, "instance_ids", lambda: [])                 # no cooler: nobody is asked anything
+    assert device.restart_in_windows() is False and len(ran) == 4
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the Windows shell starts the program")
+def test_a_program_started_through_the_shell_is_waited_for_and_its_exit_code_read():
+    """The way pnputil is run, short of the administrator's rights: no test asks for those (conftest)."""
+    cmd = device._system("cmd.exe")
+    assert device._shell_run(cmd, "/c exit 7", 20, "open") == 7
+    assert device._shell_run(cmd, "/c exit 0", 20, "open") == 0
+    assert device._shell_run(cmd, "/c ping -n 6 127.0.0.1 >nul", 0.3, "open") is None          # not done in time
+    assert device._shell_run(cmd + ".is-not-there", "", 5, "open") is None                     # did not run
+
+
+def test_the_coolers_names_in_windows_are_read_without_asking_anybody():
+    """Whatever is plugged in here, and nothing on a PC without a cooler: the names are of the cooler's kind."""
+    names = device.instance_ids()
+    assert isinstance(names, list) and all(name.upper().startswith("USB\\VID_3633&PID_0009\\") for name in names)

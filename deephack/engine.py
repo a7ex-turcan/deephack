@@ -11,6 +11,7 @@ import hashlib
 import os
 import queue
 import subprocess
+import threading
 import time
 import traceback
 from pathlib import Path
@@ -37,6 +38,8 @@ MIN_UPLOAD_INTERVAL = 8.0     # seconds between flash writes, whatever the mode 
 REOPEN_INTERVAL = 3.0
 SILENT_AFTER = 2            # times in a row the cooler was found on USB and answered nothing, before it is called
                             # "silent" and no longer "missing" (see _device_step)
+RESTART_HOLD = 120.0        # seconds the cooler is left alone while Windows is asked to start it anew, at the most:
+                            # its question waits for an answer, and whoever has the cooler open is in the way
 TICK = 0.5
 CLOCK_SYNC = 3600.0         # the sensor screens' clock is set when shown and then hourly
 FLIP_INTERVAL = 0.1         # stored pictures: the firmware shows ten a second and drops what comes faster
@@ -160,6 +163,7 @@ class Engine(QThread):
         self._dev: device.Mystique | None = None
         self._dev_state = "missing" if use_device else "preview"   # connected | busy | missing | silent | preview
         self._silent = 0                  # times in a row the cooler was opened and did not answer its first command
+        self._restarting = False          # Windows is being asked to start the cooler anew (restart_device)
         self._next_open = 0.0
         self._on_screen = None            # "ours" | "restore" | (screen, layout) of a sensor screen | None (unknown)
         self._display = None              # the device's display mode, device.MODE_*
@@ -242,6 +246,31 @@ class Engine(QThread):
 
     def retry_device(self) -> None:
         self._commands.put(lambda: setattr(self, "_next_open", 0.0))
+
+    def restart_device(self) -> None:
+        """Have Windows start the cooler's USB device anew, which brings back one that answers nothing (the
+        state "silent", issue #83) without a restart of the PC. Windows asks for an administrator's rights;
+        the cooler is left alone until that is over and opened again then. The state's "restarting" says
+        that it is going on."""
+        def begin() -> None:
+            if self._restarting:
+                return
+            if self._dev is not None:
+                self._drop_device()
+            self._restarting, self._next_open = True, time.monotonic() + RESTART_HOLD
+            threading.Thread(target=ask, name="restart cooler", daemon=True).start()
+
+        def ask() -> None:
+            try:
+                device.restart_in_windows()
+            except Exception:                    # noqa: BLE001  (then it is as it was, and the window says so)
+                traceback.print_exc()
+            self._commands.put(over)
+
+        def over() -> None:
+            self._restarting, self._next_open = False, 0.0
+
+        self._commands.put(begin)
 
     def flash_firmware(self, which: str, stock_path: str | None = None) -> None:
         """Send the cooler another firmware: "direct" (draws from USB) or "stock" (DeepCool's own). This can
@@ -413,7 +442,8 @@ class Engine(QThread):
                 # missing, and no cable is to be checked: its first endpoint takes no packets any more. A
                 # direct drawing patch before 17 gets there when the rest of a frame comes late (issue
                 # #83), and nothing sent from here brings it back: the cooler is to be configured anew,
-                # which a restart of the PC does. The window says so.
+                # which Windows does when it starts the device again (restart_device) or the PC is
+                # restarted. The window says so.
                 unanswered = self._dev is not None and isinstance(e, usb.core.USBTimeoutError)
                 self._drop_device()
                 self._silent = self._silent + 1 if unanswered else 0
@@ -957,6 +987,7 @@ class Engine(QThread):
         state = {
             "device": self._dev_state,
             "deepcool_running": deepcool_running() if self._dev_state == "busy" else False,
+            "restarting": self._restarting,
             "enabled": enabled,
             "mode": self._mode.id,
             "mode_status": self._mode.status,

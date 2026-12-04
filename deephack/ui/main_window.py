@@ -49,9 +49,10 @@ APP_KEYS = (("key_next_mode", "Next mode", "Puts the mode after the one on the c
 
 
 REFUSED = "Windows will not give deephack this key: another program has it, or it is no single key."
-SILENT = ("The cooler is connected and answers nothing, so its screen stands still. Restart the PC to get it back. "
-          "It can get like this when the PC is held up in the middle of a frame; version 17 of the direct drawing "
-          "firmware puts an end to that.")              # the engine's "silent": issue #83
+SILENT = ("The cooler is connected and answers nothing, so its screen stands still. It comes back when Windows "
+          "starts it again: the button has Windows do that, and Windows asks for an administrator's rights first. "
+          "A restart of the PC does it too. It can get like this when the PC is held up in the middle of a frame; "
+          "version 17 of the direct drawing firmware puts an end to that.")     # the engine's "silent": issue #83
 
 
 def _card() -> tuple[QFrame, QVBoxLayout]:
@@ -244,13 +245,13 @@ class MainWindow(QMainWindow):
         outer.setContentsMargins(28, 22, 28, 22)
         outer.setSpacing(16)
 
-        # banner: another program holds the USB device
+        # banner: another program holds the USB device, or the cooler answers nothing
         self._banner = QFrame(objectName="banner")
         b = QHBoxLayout(self._banner)
         b.setContentsMargins(14, 10, 10, 10)
         self._banner_text = _label("", wrap=True)
         self._banner_button = QPushButton("Quit DeepCool app")
-        self._banner_button.clicked.connect(self._quit_deepcool)
+        self._banner_button.clicked.connect(self._banner_pressed)
         b.addWidget(self._banner_text, 1)
         b.addWidget(self._banner_button)
         self._banner.hide()
@@ -950,7 +951,7 @@ class MainWindow(QMainWindow):
         elif dev == "silent":
             self._dot.set_color(style.ERR)
             self._device_title.setText("Cooler does not answer")
-            self._device_sub.setText("Restart the PC")
+            self._device_sub.setText("Windows is asked to restart it" if state.get("restarting") else "It needs a restart")
         else:
             self._dot.set_color(style.ERR)
             self._device_title.setText("Cooler not found")
@@ -963,7 +964,8 @@ class MainWindow(QMainWindow):
             self._banner_button.setText("Quit DeepCool app" if running else "Retry")
         elif dev == "silent":
             self._banner_text.setText(SILENT)
-            self._banner_button.setText("Retry")
+            self._banner_button.setText("Restart the cooler")
+        self._banner_button.setEnabled(not (dev == "silent" and state.get("restarting")))
         if self._viewing == self._live:
             now = state.get("mode_status", "")
         else:
@@ -1004,7 +1006,11 @@ class MainWindow(QMainWindow):
             text = ""
         self._caption.setText(text)
 
-    def _quit_deepcool(self) -> None:
+    def _banner_pressed(self) -> None:
+        """The banner's button: what it does goes by what the banner is about."""
+        if self._state.get("device") == "silent":
+            self.engine.restart_device()         # Windows asks first; the state's "restarting" says it is going on
+            return
         if self._state.get("deepcool_running"):
             quit_deepcool()
         self.engine.retry_device()

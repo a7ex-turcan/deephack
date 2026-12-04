@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import io
+import os
 import struct
 import sys
 import time
@@ -469,7 +470,7 @@ class Mystique:
         that is held up for that long between the answer and the picture (the PC busy, this program not
         getting its turn) would send the picture to a cooler that no longer expects one, and until the
         patch's version 17 that shut the cooler's first endpoint to every command and picture after it,
-        with one frame standing on the screen, until the PC was restarted (issue #83). So the time is
+        with one frame standing on the screen, until Windows started it anew (issue #83). So the time is
         looked at here: a picture that would come late is not sent, the cooler is left alone until it has
         given the frame up for certain, and TimeoutError is raised, as for a cooler that is busy. The
         same error when the picture went out so late that the cooler may not have shown it. What cannot
@@ -515,6 +516,84 @@ class Mystique:
 
 class NoPage(RuntimeError):
     """A part of the picture was to be drawn, and the page under it is not one that was drawn."""
+
+
+def instance_ids() -> list[str]:
+    """What Windows calls the coolers that are plugged in: "USB\\VID_3633&PID_0009\\<its serial number>"."""
+    if sys.platform != "win32":
+        return []
+    import ctypes
+    from ctypes import wintypes
+
+    cfgmgr = ctypes.WinDLL("cfgmgr32")
+    cfgmgr.CM_Get_Device_ID_List_SizeW.argtypes = [ctypes.POINTER(wintypes.ULONG), wintypes.LPCWSTR, wintypes.ULONG]
+    cfgmgr.CM_Get_Device_ID_ListW.argtypes = [wintypes.LPCWSTR, ctypes.c_wchar_p, wintypes.ULONG, wintypes.ULONG]
+    kind, there = f"USB\\VID_{VID:04X}&PID_{PID:04X}", 0x001 | 0x100      # devices of this kind; only those plugged in
+    size = wintypes.ULONG()
+    if cfgmgr.CM_Get_Device_ID_List_SizeW(ctypes.byref(size), kind, there) or size.value < 2:
+        return []
+    names = ctypes.create_unicode_buffer(size.value)
+    if cfgmgr.CM_Get_Device_ID_ListW(kind, names, size.value, there):
+        return []
+    return [name for name in names[:size.value].split("\0") if name]
+
+
+def restart_in_windows(wait: float = 60.0) -> bool:
+    """Have Windows stop the cooler's USB device and start it again, as `pnputil /restart-device` does. The
+    cooler is configured anew then, which arms an endpoint that takes nothing any more: it brought back a
+    cooler that stood on one frame and answered nothing (issue #83), for which a restart of the PC was
+    thought to be needed. Windows asks for an administrator's rights first.
+
+    True: Windows did it. False: no cooler is plugged in, the question was answered with no, or pnputil said
+    it could not. Whoever holds the cooler open lets go of it first."""
+    done = False
+    for name in instance_ids():
+        done = _elevated(_system("pnputil.exe"), f'/restart-device "{name}"', wait) == 0 or done
+    return done
+
+
+def _system(program: str) -> str:
+    """A program of Windows' own by its whole path: not whatever has its name in the folder we were started in."""
+    return os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", program)
+
+
+def _elevated(program: str, arguments: str, wait: float) -> int | None:
+    """Run a program with an administrator's rights, which Windows asks the user for, without a window, and
+    wait for it to end. Its exit code. None: it did not run (the answer was no) or was not done in `wait`
+    seconds; the wait for the answer is not counted."""
+    return _shell_run(program, arguments, wait, "runas")
+
+
+def _shell_run(program: str, arguments: str, wait: float, how: str) -> int | None:
+    """`_elevated`, by the Windows shell's word for how the program is started: "runas" with an
+    administrator's rights, "open" as we are (which is what a test can do)."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Info(ctypes.Structure):                # SHELLEXECUTEINFOW
+        _fields_ = [("size", wintypes.DWORD), ("mask", wintypes.ULONG), ("window", wintypes.HWND),
+                    ("verb", wintypes.LPCWSTR), ("file", wintypes.LPCWSTR), ("parameters", wintypes.LPCWSTR),
+                    ("directory", wintypes.LPCWSTR), ("show", ctypes.c_int), ("instance", wintypes.HINSTANCE),
+                    ("id_list", ctypes.c_void_p), ("class_name", wintypes.LPCWSTR), ("class_key", wintypes.HKEY),
+                    ("hot_key", wintypes.DWORD), ("icon", wintypes.HANDLE), ("process", wintypes.HANDLE)]
+
+    shell32, kernel32, ole32 = ctypes.WinDLL("shell32"), ctypes.WinDLL("kernel32"), ctypes.WinDLL("ole32")
+    info = Info(size=ctypes.sizeof(Info), mask=0x40 | 0x400,              # the process is ours to wait for; no message boxes
+                verb=how, file=program, parameters=arguments, show=0)
+    ours = ole32.CoInitializeEx(None, 0x2 | 0x4) in (0, 1)                # the shell may want COM on this thread
+    try:
+        if not shell32.ShellExecuteExW(ctypes.byref(info)) or not info.process:
+            return None
+        process, code = wintypes.HANDLE(info.process), wintypes.DWORD()
+        try:
+            if kernel32.WaitForSingleObject(process, wintypes.DWORD(int(wait * 1000))) != 0:
+                return None
+            return code.value if kernel32.GetExitCodeProcess(process, ctypes.byref(code)) else None
+        finally:
+            kernel32.CloseHandle(process)
+    finally:
+        if ours:
+            ole32.CoUninitialize()
 
 
 def part_box(jpeg: bytes, at: tuple[int, int]) -> tuple[int, int, int, int]:

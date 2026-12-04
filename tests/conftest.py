@@ -40,6 +40,16 @@ def no_real_updates(monkeypatch, tmp_path_factory):
     monkeypatch.delenv(update.FEED_ENV, raising=False)
 
 
+@pytest.fixture(autouse=True)
+def no_question_from_windows(monkeypatch):
+    """deephack can have Windows start the cooler's USB device anew, for which Windows puts its question
+    about an administrator's rights on the screen. Not in tests: one that gets there fails."""
+    def asked(program, arguments, wait):
+        raise AssertionError(f"a test was about to run {program} {arguments} as an administrator")
+
+    monkeypatch.setattr(device, "_elevated", asked)
+
+
 @pytest.fixture
 def collector(monkeypatch):
     """For a test that counts what the collector frees after `filters.dropped()`: the run that is sent for

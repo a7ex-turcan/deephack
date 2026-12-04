@@ -39,7 +39,7 @@ def window(tmp_path, monkeypatch):
         lambda number, modifiers, key: key != 0x78 and registered.setdefault(number, (modifiers, key)) is not None,
         lambda number: registered.pop(number, None)))
     for name in ("set_preview", "reload_mode", "reload_preview", "mode_value", "mode_action", "flash_firmware", "forget_firmware",
-                 "retry_device"):
+                 "retry_device", "restart_device"):
         monkeypatch.setattr(engine, name, lambda *a, name=name: asked.append((name, *a)))
     win = main_window.MainWindow(config, engine)
     win.asked, win.registered = asked, registered
@@ -641,13 +641,22 @@ def test_the_list_of_teams_goes_by_the_league_and_a_team_of_the_old_league_is_dr
 
 
 def test_a_cooler_that_answers_nothing_is_not_called_missing(window):
-    """The engine's "silent" (issue #83): no cable is to be checked. What helps is said, with a way to try again."""
+    """The engine's "silent" (issue #83): no cable is to be checked. What helps is said, and the button does
+    it: Windows starts the cooler anew, which is not asked for twice while it goes on."""
     quiet = dict(state(16), device="silent", firmware=None)
     window._on_state(quiet)
-    assert window._device_title.text() == "Cooler does not answer" and window._device_sub.text() == "Restart the PC"
-    assert window._banner.isVisible() and "Restart the PC" in window._banner_text.text()
-    assert window._banner_button.text() == "Retry"
+    assert window._device_title.text() == "Cooler does not answer" and window._device_sub.text() == "It needs a restart"
+    assert window._banner.isVisible() and "Windows" in window._banner_text.text() and "restart of the PC" in window._banner_text.text()
+    assert window._banner_button.text() == "Restart the cooler" and window._banner_button.isEnabled()
     window._banner_button.click()
-    assert window.asked[-1] == ("retry_device",)
+    assert window.asked[-1] == ("restart_device",)
+    window._on_state(dict(quiet, restarting=True))
+    assert window._device_sub.text() == "Windows is asked to restart it" and not window._banner_button.isEnabled()
+    window._banner_button.click()
+    assert window.asked.count(("restart_device",)) == 1
     window._on_state(dict(quiet, device="missing"))
     assert window._device_title.text() == "Cooler not found" and not window._banner.isVisible()
+    window._on_state(dict(quiet, device="busy", deepcool_running=False))          # the other banner: its button is as it was
+    assert window._banner_button.text() == "Retry" and window._banner_button.isEnabled()
+    window._banner_button.click()
+    assert window.asked[-1] == ("retry_device",)

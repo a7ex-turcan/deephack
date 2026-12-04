@@ -259,6 +259,29 @@ def test_videos_of_many_sizes_leave_no_threads_behind():
     assert native_threads() - before <= 4                    # (a thread or two of Python's own may come and go)
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="counts threads the way Windows does")
+def test_a_thread_that_makes_pictures_gets_no_threads_of_its_own():
+    """PyAV keeps what turns a frame into RGB once for every Python thread that asks, and ffmpeg gives each
+    of those threads of its own unless told not to: 15 on a PC with 32 cores. Pictures are made on asyncio's
+    pool of threads, which has 32 there: 480 idle threads from the first seconds of a video on (#84)."""
+    import threading
+
+    frame = av.VideoFrame(854, 480, "yuv420p")
+    for plane in frame.planes:
+        plane.update(bytes(plane.buffer_size))
+    one = video.picture(frame, "fill")                       # (the filters for this size are made: not counted)
+    before, during = native_threads(), []
+
+    def work() -> None:
+        assert video.picture(frame, "fill").tobytes() == one.tobytes()
+        during.append(native_threads())
+
+    worker = threading.Thread(target=work)
+    worker.start()
+    worker.join(20)
+    assert during and during[0] - before <= 2, (before, during)           # the thread itself, and none for it
+
+
 def test_filters_that_are_dropped_are_freed_soon_not_whenever_python_gets_to_it(monkeypatch, collector):
     """A graph of filters and its filters hold each other, so one that is dropped waits for Python's
     collector, and one that has lived for a while waits long: 66 MB of them after three hours of TikTok,

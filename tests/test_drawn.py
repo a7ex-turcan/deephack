@@ -440,7 +440,7 @@ def _slow_usb(monkeypatch, cooler, jpeg, seconds):
 @pytest.mark.parametrize("version", [1, 16, 17])
 def test_a_host_that_was_held_up_does_not_send_its_frame(cooler, monkeypatch, version):
     """The patch gives a frame up two seconds after its "go ahead". The rest of one that comes later shut a
-    cooler with a patch before 17 to everything, until the PC was restarted: seen on a cooler that had
+    cooler with a patch before 17 to everything, until Windows started it anew: seen on a cooler that had
     played a video since the day before. The driver looks at the time, and sends nothing to a cooler that
     may have stopped waiting."""
     cooler.direct = version
@@ -492,7 +492,7 @@ def test_a_frame_that_went_out_late_is_not_taken_for_drawn(cooler, monkeypatch):
 
 def test_a_cooler_that_answers_nothing_is_called_silent_and_not_missing(tmp_path, monkeypatch, cooler):
     """It is on USB and lets itself be opened, and its first endpoint takes nothing: "check the cable" is not
-    what is to be said, and the window says "restart the PC" (engine state "silent")."""
+    what is to be said, and the window says what helps (engine state "silent")."""
     cooler.direct = 16
     eng = _engine(tmp_path, monkeypatch)
     states = []
@@ -515,7 +515,7 @@ def test_a_cooler_that_answers_nothing_is_called_silent_and_not_missing(tmp_path
     eng._next_open = 0.0
     eng._device_step(True)
     assert seen() == "silent"                                             # and stays so while it is tried again
-    cooler.shut = False                                                   # the PC was restarted
+    cooler.shut = False                                                   # Windows started it anew
     eng._next_open = 0.0
     _show(eng, BLUE)
     assert seen() == "connected" and cooler.screen == _drawn(BLUE) and eng._silent == 0
@@ -526,3 +526,58 @@ def test_a_cooler_that_answers_nothing_is_called_silent_and_not_missing(tmp_path
         eng._next_open = 0.0
         eng._device_step(True)
     assert seen() == "missing"
+
+
+def test_windows_starts_a_silent_cooler_anew_when_asked(tmp_path, monkeypatch, cooler):
+    """What brought the cooler on the desk back was Windows starting its USB device again (#83), and the
+    window has a button for it. The cooler is left alone while Windows asks its question and does it, and
+    opened again when Windows is done; a second press in that time asks nobody anything."""
+    import threading
+
+    cooler.direct = 16
+    eng = _engine(tmp_path, monkeypatch)
+    states = []
+    eng.stateChanged.connect(states.append)
+
+    def seen(key="device"):
+        eng._emit_state(True)
+        return states[-1][key]
+
+    def commands():
+        while not eng._commands.empty():
+            eng._commands.get_nowait()()
+
+    _show(eng, RED)
+    cooler.shut = True
+    _show(eng, BLUE, steps=1)
+    for _ in range(engine.SILENT_AFTER):
+        eng._next_open = 0.0
+        eng._device_step(True)
+    assert seen() == "silent" and seen("restarting") is False
+
+    asked, answered, looked = [], threading.Event(), []
+
+    def restart_in_windows():
+        asked.append(1)
+        answered.wait(10)                                    # Windows' question is on the screen
+        cooler.shut = False
+        return True
+
+    monkeypatch.setattr(device, "restart_in_windows", restart_in_windows)
+    monkeypatch.setattr(device.libusb_package, "find", lambda **kwargs: looked.append(1) or cooler)
+    eng.restart_device()
+    eng.restart_device()
+    commands()
+    assert seen("restarting") is True and seen() == "silent"
+    for _ in range(3):
+        eng._device_step(True)
+    assert looked == []                                      # nobody opens the cooler meanwhile
+    answered.set()
+    for _ in range(500):
+        if not eng._commands.empty():
+            break
+        threading.Event().wait(0.01)
+    commands()
+    assert asked == [1] and seen("restarting") is False
+    _show(eng, BLUE)
+    assert looked and seen() == "connected" and cooler.screen == _drawn(BLUE)

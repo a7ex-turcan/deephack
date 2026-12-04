@@ -220,7 +220,7 @@ def test_the_rest_of_a_frame_that_comes_late_is_thrown_away(cooler, tmp_path):
     """A host that was held up for longer than the patch waits, and then sends the rest of its frame
     (issue #83). Until version 16 the first of those packets was left for the stock firmware's upload
     loop, which was not running: endpoint 1 was never armed again, and the cooler took no command and no
-    picture until the PC was restarted."""
+    picture until Windows started it anew."""
     driver, usb = cooler.driver(), cooler.machine.usb
     jpeg, before = card("#309060", (20, 40, 460, 160)), card("#903090", (20, 500, 460, 620))
     driver.draw_jpeg(before)

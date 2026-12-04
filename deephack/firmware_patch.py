@@ -22,7 +22,7 @@ CHANGES = {
     14: "a packet is copied by the firmware's own memcpy and the frame's sum is checked in the main loop, not byte by byte in the USB interrupt",
     15: "the three buffers go back to the heap when an upload is announced, or when asked: an upload needs 2 MiB of it in one piece",
     16: "the 14 lights on the pump head take their colours from the host and fade to them, sixty steps a second",
-    17: "the rest of a frame that comes after the frame was given up is thrown away: it shut the cooler to every command and picture until the PC was restarted (#83)",
+    17: "the rest of a frame that comes after the frame was given up is thrown away: it shut the cooler to every command and picture until Windows started it anew (#83)",
 }
 STOCK_SHA256 = "df9c19b5ca87879bad559da9bb00f2560e1e9330eba44b89a549590414017e6e"      # MYSTIQUE_2.70.bin
 STOCK_SIZE = 451096

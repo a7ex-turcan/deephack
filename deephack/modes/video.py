@@ -230,7 +230,20 @@ def picture(frame, fit: str = "fill", size: tuple[int, int] = (W, H)) -> Image.I
             _graphs[key] = (graph,)
         graph = _graphs[key][0]
         graph.push(frame)
-        return graph.pull().to_image()
+        return _image(graph.pull())
+
+
+def _image(frame) -> Image.Image:
+    """A frame as a picture in RGB, made by the thread that asks and by no other. Left to itself PyAV (19.0.2)
+    has ffmpeg do it with threads of its own, 15 of them on a PC with 32 cores, and keeps a set of those for
+    every Python thread that ever asked, for as long as that thread lives. Pictures are asked for from
+    asyncio's pool of 32 threads: that came to 480 threads, 450 of them made in the three seconds after a
+    video began and all of them there until the app was closed, for a picture that is the same to the last
+    bit and made no sooner (#84)."""
+    try:
+        return frame.to_image(threads=1)
+    except TypeError:                            # a PyAV that cannot be told
+        return frame.to_image()
 
 
 def brief(error: Exception) -> str:
