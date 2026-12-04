@@ -8,7 +8,7 @@ the release is cut.
 "Patch" is the direct drawing patch for the cooler's firmware. The app carries it and installs it from
 Settings; a newer one is offered there when the cooler has an older one.
 
-## Unreleased
+## 0.23.1 (2026-12-04)
 
 - **A screen that froze for good.** With the direct drawing firmware, a PC that was held up for two
   seconds in the middle of a frame could leave the cooler taking no pictures and no commands, with one
