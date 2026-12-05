@@ -8,7 +8,7 @@ the release is cut.
 "Patch" is the direct drawing patch for the cooler's firmware. The app carries it and installs it from
 Settings; a newer one is offered there when the cooler has an older one.
 
-## Unreleased
+## 0.24.0 (2026-12-05)
 
 - **YouTube links: ready for the day YouTube wants its JavaScript run.** yt-dlp says the way links
   play today will end, and that it then needs deno or Node 22 next to it. When a link will not open
