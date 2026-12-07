@@ -369,6 +369,64 @@ def test_an_nfl_game_has_its_down_and_who_has_the_ball(tmp_path, monkeypatch):
     assert f.mode.status == "LIVE CAR 3 – 0 TB · Q1 · 10:00"
 
 
+def test_an_nfl_game_has_the_timeouts_each_team_has_left(tmp_path, monkeypatch):
+    """As read on a recorded game (issue #82): marks under each team's record, one out with each timeout."""
+    def stands(away, home):
+        return play() if away is None else {**play(), "awayTimeouts": away, "homeTimeouts": home}
+
+    def at(away=3, home=3, state="in", period=1, name="STATUS_IN_PROGRESS", league=NFL, season=2):
+        return event(league, state=state, name=name, period=period, clock=600.0, shown="10:00", season=season,
+                     situation=stands(away, home), **TAMPA).timeouts
+
+    assert at() == (3, 3, 3) and at(2, 3) == (2, 3, 3) and at(0, 1) == (0, 1, 3)
+    assert at(name="STATUS_HALFTIME", period=2) == (3, 3, 3)                                    # the half: no down, and both at three
+    assert at(state="post") == () and at(state="pre") == ()
+    assert at(league=NHL) == ()                                                                 # the NFL's only
+    assert at("3", 3) == () and at(True, 3) == () and at(-1, 3) == () and at(3, 7) == () and at(2.0, 3) == ()
+    assert event(NFL, **TAMPA).timeouts == ()                                                   # a feed that says nothing of it
+    without = event(NFL, name="STATUS_IN_PROGRESS", situation=stands(None, None), **TAMPA)      # ... and the game's first answer
+    assert without.down and without.timeouts == ()
+    # overtime, which no recording has: two in a season's game, three in the playoffs, and never fewer than the feed says
+    assert at(2, 1, period=5) == (2, 1, 2) and at(2, 1, period=5, season=3) == (2, 1, 3) and at(3, 2, period=5) == (3, 2, 3)
+
+    # drawn: three marks under each record and nothing else; the one nearest the middle of the board goes out first
+    monkeypatch.setattr(nba, "config_dir", lambda: tmp_path)
+    def board(away, home, lit=(), final=False, period=1):
+        game = event(NFL, name="STATUS_IN_PROGRESS", period=period, clock=600.0, shown="10:00", situation=stands(away, home), **TAMPA)
+        return nba._board("CAR", game, lit, final)
+    def differ(one, two):
+        return Image.frombytes("RGB", one.size, bytes(a ^ b for a, b in zip(one.tobytes(), two.tobytes()))).getbbox()
+    bare, full = board(None, None), board(3, 3)
+    marks = differ(bare, full)
+    assert marks is not None and 306 < marks[1] and marks[3] < 336                              # under the records, over the scores
+    assert 80 < marks[0] < 128 and 352 < marks[2] < 400                                         # a team's under its own name
+    one = differ(full, board(2, 3))                                                             # CAR's, on the left (away @ home)
+    assert one is not None and 128 < one[0] and one[2] < 240 and one[2] == marks[2] - 224 and one[2] - one[0] < 24
+    two = differ(full, board(3, 1))                                                             # TB's: two of them, the outer one stays
+    assert two is not None and two[0] == marks[0] + 224 and 352 < two[2] < marks[2] - 20
+    assert differ(board(0, 0), bare) is not None                                                # none left: three marks that are out
+    over = differ(bare, board(2, 2, period=5))                                                  # overtime: two marks a team
+    assert marks[0] < over[0] and over[2] < marks[2]
+    assert differ(board(3, 3, final=True), board(None, None, final=True)) is None               # not on a final
+    lit = (("CAR", 6),)                                                                         # "+6" stands where CAR's would be
+    assert differ(board(None, None, lit), board(2, 2, lit))[0] > 240
+
+    # followed: a timeout is a new picture, and the line of the app says nothing of it
+    f = Match(monkeypatch, tmp_path, {"league": "nfl", "team": "CAR"})
+    kick_off = (datetime.now(timezone.utc) - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%MZ")
+    def says(away, home):
+        return event(NFL, detail="10:00 - 1st", name="STATUS_IN_PROGRESS", clock=600.0, shown="10:00", date=kick_off,
+                     situation=stands(away, home), **TAMPA)
+    f.says = says(3, 3)
+    f.listed = [replace(f.says, state="pre", detail="", down="", ball="", timeouts=())]
+    first = f.frame()
+    assert isinstance(first, base.Part) and f.mode.status == "LIVE CAR 3 – 0 TB · Q1 · 10:00 · 1st & 10 at CAR 28"
+    assert f.frame(nba.LIVE_QUICK) is None                                                      # the same answer: nothing to draw
+    f.says = says(3, 2)
+    after = f.frame(nba.LIVE_QUICK)
+    assert isinstance(after, base.Part) and after.page is not first.page and f.mode.status == "LIVE CAR 3 – 0 TB · Q1 · 10:00 · 1st & 10 at CAR 28"
+
+
 def test_the_week_of_an_nfl_game_and_the_playoffs_in_either_shape_of_the_feed():
     """Its highlights are titled by them (issue #75). Probed 1 Dec 2026: the scoreboard has `season.type`, a team's
     list of games `seasonType.type` and a `season` without one."""

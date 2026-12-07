@@ -8,6 +8,13 @@ the release is cut.
 "Patch" is the direct drawing patch for the cooler's firmware. The app carries it and installs it from
 Settings; a newer one is offered there when the cooler has an older one.
 
+## Unreleased
+
+- **Sports: the NFL's timeouts on the scoreboard.** While an NFL game is on, three small marks stand
+  under each team's record, and one goes out with each timeout the team takes. At the half all three
+  are back. In overtime there are two, and three in the playoffs: that part is by the league's rules,
+  no overtime has been seen on the feed yet.
+
 ## 0.24.0 (2026-12-05)
 
 - **YouTube links: ready for the day YouTube wants its JavaScript run.** yt-dlp says the way links

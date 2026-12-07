@@ -4,7 +4,8 @@ It began as the NBA mode, and is still saved as "nba". The leagues it knows, and
 sport to another, are in leagues.py (issue #68): the NFL and the NHL have the NBA's pages with their own
 periods; football (soccer) has the home team first, the minute as the feed writes it for a clock, and its
 goals with their scorers where the others have points per period. An NFL game that is on has its down and
-distance under the score, and a ball beside the team that has it (issue #73).
+distance under the score, a ball beside the team that has it (issue #73), and under each team's record the
+timeouts it has left, as marks that go out one by one (issue #82).
 
 With a team picked, its games in progress take over the screen as a big scoreboard. On DeepCool's own
 firmware it is redrawn every few minutes (never play by play: every redraw is a write to the cooler's flash).
@@ -105,6 +106,8 @@ BG_TOP, BG_BOTTOM = (22, 28, 48), (10, 12, 22)
 CARD = (255, 255, 255, 18)
 TEXT, MUTED, DIM = (244, 246, 252), (150, 158, 180), (112, 120, 142)
 RED_ZONE = (255, 138, 128)       # the NFL's down and distance, inside the 20
+TIMEOUTS, TIMEOUTS_OVER = 3, 2   # the NFL: the timeouts a team has in a half, and in the overtime of a season's game
+TIMEOUTS_TOP = 316               # ... where their marks are on the scoreboard: under the record, where "+6" lights up
 ORANGE, LIVE, OVER = (238, 122, 48), (240, 84, 84), (84, 92, 118)
 
 
@@ -152,6 +155,7 @@ class Game:
                             # highlights are titled by it); 0 before the season
     of: str = ""            # football: `cup` as the feed's own name for that competition ("uefa.champions"): whose
                             # channel the match's highlights are on goes by it
+    timeouts: tuple = ()    # the NFL while the game is on: (the away team's left, the home team's, of how many)
 
 
 def sides(game: Game) -> tuple[Side, Side]:
@@ -287,6 +291,23 @@ def _down(comp: dict, state: str, status: str, period: int) -> tuple[str, str, b
     return words, where.get(str(has), ""), bool(s.get("isRedZone"))
 
 
+def _timeouts(comp: dict, state: str, period: int, playoff: bool) -> tuple:
+    """The NFL while a game is on: the timeouts each side has left, and of how many: (away's, home's, of).
+    From the game's `situation`, where the down is. Read on a recorded game (Kansas City at the LA Rams,
+    4 Dec 2026, 302 answers): eight timeouts, each taken off in the same answer whose last play is
+    "Timeout", and both sides back at 3 at the half. The game's first answer and its final one have none.
+
+    Overtime was not in it. By the league's rules a side has two there, and three in the playoffs, so that
+    is how many marks there are: more when the feed says a side has more."""
+    s = comp.get("situation")
+    if state != "in" or not isinstance(s, dict):
+        return ()
+    left = (s.get("awayTimeouts"), s.get("homeTimeouts"))
+    if not all(type(n) is int and 0 <= n <= 2 * TIMEOUTS for n in left):
+        return ()
+    return (*left, max(TIMEOUTS if period <= 4 or playoff else TIMEOUTS_OVER, *left))
+
+
 def _season(event: dict) -> tuple[bool, int]:
     """Whether a game is of the playoffs, and the feed's number for its week (the NFL's: of the season, or of
     the playoffs; 0 before the season, and where there are no weeks). Which part of the season it is, the
@@ -331,7 +352,8 @@ def parse_event(event: dict, league: League = NBA) -> Game | None:
                     sides["away"], sides["home"], str(status.get("displayClock") or ""),
                     float(left) if isinstance(left, (int, float)) else None, str(event.get("id") or ""),
                     league, str(kind.get("name") or ""), notes,
-                    playoff, _cup(event, league), *down, week, _of(event, league))
+                    playoff, _cup(event, league), *down, week, _of(event, league),
+                    _timeouts(comp, state, period, playoff) if league.sport.downs else ())
     except (KeyError, IndexError, TypeError, ValueError, AttributeError):
         return None
 
@@ -796,6 +818,28 @@ def _write_down(d: ImageDraw.ImageDraw, game: Game, places) -> None:
                 d.line([x + dx, 262, x + dx, 268], fill=(244, 240, 232), width=1)
 
 
+def _write_timeouts(img: Image.Image, game: Game, places, lit) -> ImageDraw.ImageDraw:
+    """The NFL: the timeouts each team has left, as marks under its record. One goes out with each that is
+    taken, from the middle of the board outwards. None under a team whose score is lit: its "+6" stands
+    there for those three seconds."""
+    away, home, most = game.timeouts
+    wide, high, gap = 20, 6, 6
+    layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+    for side, cx, _ in places:
+        if _key(side) in lit:
+            continue
+        left = home if side is game.home else away
+        start = cx - (most * wide + (most - 1) * gap) // 2
+        for i in range(most):
+            has = i < left if cx < W / 2 else i >= most - left
+            x = start + i * (wide + gap)
+            d.rounded_rectangle([x, TIMEOUTS_TOP, x + wide - 1, TIMEOUTS_TOP + high - 1], radius=2,
+                                fill=TEXT + (235,) if has else (255, 255, 255, 46))
+    img.alpha_composite(layer)
+    return ImageDraw.Draw(img)
+
+
 def _write_goals(d: ImageDraw.ImageDraw, game: Game, middle: int = 549, most: int = 5) -> None:
     """Football has no points per period. Under the score stand its goals, each team's on its side, with the
     minute and who scored: the last five of a team, should there be more (`most`; round `middle`)."""
@@ -875,6 +919,8 @@ def _drawn_board(team: str, game: Game, lit: tuple, final: bool, beside: tuple =
     d.text((W / 2, 388), "–", font=f(render.LIGHT, 60), fill=DIM, anchor="mm")
     if game.down and not final:
         _write_down(d, game, places)
+    if game.timeouts and not final:
+        d = _write_timeouts(img, game, places, flash)
 
     # points per period, or football's goals; with another game's line under them they move together
     layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
