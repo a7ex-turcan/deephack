@@ -262,6 +262,8 @@ def test_a_tall_photo_moves_up_or_down_and_one_that_fits_stays(tmp_path, monkeyp
     m._since = time.time() - 59.5
     assert asyncio.run(m.frame()).getpixel((240, 639))[1] > 250
 
+    assert m._coming is not None             # half a second before its time is up the photo after it is being read,
+    m._coming.wait()                         # by a thread of its own: Windows will not delete a file that is open
     (tmp_path / "pics" / "1.png").unlink()
     (tmp_path / pf.STATE_NAME).unlink()
     Image.new("RGB", (960, 1284), "navy").save(tmp_path / "pics" / "fits.png")           # 2 pixels over at the bottom
