@@ -10,6 +10,10 @@ Settings; a newer one is offered there when the cooler has an older one.
 
 ## Unreleased
 
+- **Sensor readings with DeepCool's app 1.2.17.** That version gave its sensor service another address,
+  and deephack showed "no sensor service": no temperatures, no fan speeds. It is found under either
+  address now. It also lists the GPU's readings for each graphics card; deephack shows the discrete
+  card's. Worked out from DeepCool's installer, not yet confirmed on a PC that has 1.2.17.
 - **Sports: the NFL's timeouts on the scoreboard.** While an NFL game is on, three small marks stand
   under each team's record, and one goes out with each timeout the team takes. At the half all three
   are back. In overtime there are two, and three in the playoffs: that part is by the league's rules,

@@ -492,7 +492,8 @@ firmware it wrote starts and answers). What cannot be tested is another cooler's
 `python -m deephack.device --help` exposes the driver on the command line.
 
 **DeepCool's sensor service.** The DeepCool app installs a Windows service, "JZFS Sensor Bridge Service",
-that reads the hardware through HWiNFO and answers on the named pipe `\\.\pipe\jzfs_sensor_bridge_v2`,
+that reads the hardware through HWiNFO and answers on the named pipe `\\.\pipe\jzfs_sensor_bridge_v3`
+(`..._v2` up to the app's 1.2.16; deephack tries both),
 also to programs without admin rights, and keeps running when the app is closed. Requests are JSON in a
 small binary frame (`"DCS2"`, kind, length, sequence, CRC-32); `HELLO` and then `GET_SENSOR_SNAPSHOT`
 return the readings by name (`"CPU Temperature"`, `"Gpu usage"`, `"Fan list"`, ...). The System and Live

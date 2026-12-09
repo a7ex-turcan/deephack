@@ -4,6 +4,8 @@ The readings come from DeepCool's own sensor service ("JZFS Sensor Bridge", inst
 app as a Windows service). It reads the hardware through HWiNFO and answers on a local named pipe, also to
 programs without admin rights: framed JSON requests, the same ones the DeepCool app's bundled
 tools/fan-sensor-observer.mjs makes. Without the service only CPU load and memory (from Windows) are shown.
+The pipe's name and the shape of the answer have changed with the DeepCool app's versions (1.2.16, then
+1.2.17, issue #85): BridgeClient hands out one shape whichever of them answers.
 
 On DeepCool's own firmware every redraw is a write to the cooler's flash, so there this is a trend view
 redrawn every few minutes, not a live readout. Readings are taken every 10 seconds in between, on a
@@ -19,6 +21,8 @@ from __future__ import annotations
 import asyncio
 import ctypes
 import json
+import os
+import re
 import struct
 import threading
 import time
@@ -37,7 +41,12 @@ from ..config import config_dir
 from ..render import H, W
 from .base import Mode, Setting
 
-PIPE = r"\\.\pipe\jzfs_sensor_bridge_v2"
+PIPE_DIR = "\\\\.\\pipe\\"
+PIPES = (PIPE_DIR + "jzfs_sensor_bridge_v3",      # the sensor service of DeepCool's app from 1.2.17 on,
+         PIPE_DIR + "jzfs_sensor_bridge_v2")      # and of the versions up to 1.2.16
+PIPE_NAME = re.compile(r"jzfs_sensor_bridge_v(\d+)", re.IGNORECASE)
+PIPE_LOOK_SECONDS = 30                # with none of them there: how often the PC's pipes are looked through for a later one
+GPUS_SECONDS = 10 * 60                # the service's list of GPUs is asked for again after this long
 MAX_FRAME = 1 << 20
 SAMPLE_SECONDS = 10
 KEEP_SECONDS = 3 * 3600
@@ -132,13 +141,85 @@ def read_frame(f) -> tuple[int, int, dict]:
     return head[5], seq, json.loads(body)
 
 
-class BridgeClient:
-    """Connection to DeepCool's sensor service, kept open between snapshots and reopened after an error."""
+class Refused(ValueError):
+    """The service read a request and answered that it will not do it."""
 
-    def __init__(self, pipe: str = PIPE):
-        self.pipe = pipe
+
+def later_pipes() -> tuple[str, ...]:
+    """The sensor service's pipes of a later version than the ones in PIPES that this PC has, newest first.
+
+    DeepCool's app 1.2.17 gave the pipe another name (v2 became v3) and deephack, which asked for the old
+    one alone, read no sensor at all (issue #85). A later name is tried with the requests known: what such
+    a service answers has not been seen, and a reading it gives in another shape is left out."""
+    newest = max(int(PIPE_NAME.fullmatch(pipe[len(PIPE_DIR):]).group(1)) for pipe in PIPES)
+    try:
+        names = os.listdir(PIPE_DIR)
+    except OSError:
+        return ()
+    found = sorted(((int(m.group(1)), name) for name in names if (m := PIPE_NAME.fullmatch(name))), reverse=True)
+    return tuple(PIPE_DIR + name for version, name in found if version > newest)
+
+
+def per_gpu(entry) -> dict | None:
+    """One kind of reading for every GPU, by the GPU's index, where the service gives it so.
+
+    DeepCool's app 1.2.17 has {"0": {"Unit": "C", "Value": 60}, "1": {...}} where the versions before it had
+    {"Unit": "C", "Value": 60}, of the one GPU the service had picked. No GPU at all is {}."""
+    if isinstance(entry, dict) and "Value" not in entry and all(isinstance(v, dict) for v in entry.values()):
+        return entry
+    return None
+
+
+def pick_gpu(indexes: list[str], temperature: dict, cards: list) -> str | None:
+    """Which GPU's readings to show, of the indexes the snapshot has: by the service's list of GPUs the
+    discrete card, with the most memory where there is more than one; without the list the first GPU that
+    has a temperature, then the first."""
+    if len(indexes) < 2:
+        return indexes[0] if indexes else None
+    listed = [c for c in cards if isinstance(c, dict) and str(c.get("index")) in indexes]
+    if listed:
+        best = max(listed, key=lambda c: (str(c.get("type")).lower() == "discrete", _number(c.get("memorySize")) or 0.0))
+        return str(best.get("index"))
+    warm = [i for i in indexes if isinstance(temperature.get(i), dict) and (_number(temperature[i].get("Value")) or 0) > 0]
+    return (warm or indexes)[0]
+
+
+class BridgeClient:
+    """Connection to DeepCool's sensor service, kept open between snapshots and reopened after an error.
+
+    Without a pipe named, the service's pipes are tried newest first (PIPES, then later_pipes())."""
+
+    _looked = float("-inf")               # when the PC's pipes were last looked through for a later version,
+    _later: tuple[str, ...] = ()          # and the ones found
+    _gpus: tuple[float, str, list] | None = None      # (when, the pipe, the service's list of GPUs)
+
+    def __init__(self, pipe: str | None = None):
+        self.pipes = PIPES if pipe is None else (pipe,)
+        self.pipe = self.pipes[0]             # the one that is open, once one is
+        self._look = pipe is None
         self._f = None
         self._seq = 0
+
+    def _open(self):
+        """The first of the service's pipes that is there. One that is there and busy is an OSError of
+        another kind, and no other is tried."""
+        for pipes in (lambda: self.pipes, self._later_pipes):
+            for pipe in pipes():
+                try:
+                    f = open(pipe, "r+b", buffering=0)
+                except FileNotFoundError:
+                    continue
+                self.pipe = pipe
+                return f
+        raise FileNotFoundError("no sensor service")
+
+    def _later_pipes(self) -> tuple[str, ...]:
+        if not self._look:
+            return ()
+        now = time.monotonic()
+        if now - BridgeClient._looked >= PIPE_LOOK_SECONDS:
+            BridgeClient._looked, BridgeClient._later = now, later_pipes()
+        return BridgeClient._later
 
     def _request(self, op: str) -> dict:
         self._seq += 1
@@ -147,28 +228,53 @@ class BridgeClient:
             kind, got, payload = read_frame(self._f)
             if kind == 2 and got == self._seq:
                 if not payload.get("ok"):
-                    raise ValueError(f"{op} refused")
+                    raise Refused(f"{op} refused")
                 return payload
         raise ValueError(f"no answer to {op}")
 
+    def _cards(self) -> list:
+        """The service's list of GPUs (index, type, memory), asked for once in GPUS_SECONDS."""
+        kept, now = BridgeClient._gpus, time.monotonic()
+        if kept is not None and kept[1] == self.pipe and now - kept[0] < GPUS_SECONDS:
+            return kept[2]
+        try:
+            body = self._request("GET_SYSTEM_INFO").get("body")
+        except Refused:
+            body = None
+        cards = body.get("gpuInfo") if isinstance(body, dict) else None
+        cards = [{k: c.get(k) for k in ("index", "type", "memorySize")} for c in cards if isinstance(c, dict)] \
+            if isinstance(cards, list) else []
+        BridgeClient._gpus = (now, self.pipe, cards)
+        return cards
+
+    def _one_gpu(self, data: dict) -> dict:
+        """The readings with one GPU's in the place of every GPU's, the shape they had up to 1.2.16."""
+        kinds = {key: entry for key, entry in data.items()
+                 if "gpu" in str(key).lower() and per_gpu(entry) is not None}
+        if not kinds:
+            return data
+        indexes = sorted({i for entry in kinds.values() for i in entry}, key=lambda i: (len(i), i))
+        temperature = kinds.get("Gpu temperature", {})
+        chosen = pick_gpu(indexes, temperature, self._cards() if len(indexes) > 1 else [])
+        return {**data, **{key: entry.get(chosen, {}) for key, entry in kinds.items()}}
+
     def snapshot(self) -> dict | None:
-        """The current readings, None when the service is not installed or not answering."""
+        """The current readings, None when the service is not installed or not answering.
+
+        {"CPU Temperature": {"Unit": "C", "Value": 75.5}, ..., "Fan list": {name: rpm}} whichever version of
+        DeepCool's app answers: up to 1.2.15 that is the answer's body, from 1.2.16 it is body.snapshot.data,
+        and from 1.2.17 the GPU's readings in it are per GPU (see per_gpu)."""
         try:
             if self._f is None:
-                self._f = open(self.pipe, "r+b", buffering=0)
+                self._f = self._open()
                 self._request("HELLO")
             body = self._request("GET_SENSOR_SNAPSHOT").get("body")
             if not isinstance(body, dict):
                 return None
-
-            # Newer DeepCool responses wrap readings in body.snapshot.data.
             if "snapshot" in body:
                 snapshot = body.get("snapshot")
-                data = snapshot.get("data") if isinstance(snapshot, dict) else None
-                return data if isinstance(data, dict) else None
-
-            # Keep compatibility with the legacy flat response format.
-            return body
+                body = snapshot.get("data") if isinstance(snapshot, dict) else None
+            return self._one_gpu(body) if isinstance(body, dict) else None
         except (OSError, ValueError):
             self.close()
             return None
@@ -182,7 +288,7 @@ class BridgeClient:
             self._f = None
 
 
-def read_bridge(pipe: str = PIPE) -> dict | None:
+def read_bridge(pipe: str | None = None) -> dict | None:
     """One sensor snapshot from DeepCool's sensor service, None when it is not installed or not answering."""
     client = BridgeClient(pipe)
     try:

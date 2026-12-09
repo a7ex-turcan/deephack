@@ -23,12 +23,22 @@ def _answer(kind, seq, payload):
     return b"DCS2" + bytes((2, kind, 0, 0)) + struct.pack("<III", len(body), seq, zlib.crc32(body)) + body
 
 
-class FakePipe:
-    """The sensor service: answers each request, with an event pushed in front of the snapshot."""
+@pytest.fixture(autouse=True)
+def nothing_kept_about_the_service(monkeypatch):
+    """What BridgeClient keeps for every client (the later pipes it found, the service's GPUs) starts empty."""
+    monkeypatch.setattr(system.BridgeClient, "_looked", float("-inf"))
+    monkeypatch.setattr(system.BridgeClient, "_later", ())
+    monkeypatch.setattr(system.BridgeClient, "_gpus", None)
 
-    def __init__(self, snapshot_body=SNAPSHOT):
+
+class FakePipe:
+    """The sensor service: answers each request, with an event pushed in front of the snapshot. It knows
+    its GPUs (GET_SYSTEM_INFO) when it is given them, and refuses the request otherwise."""
+
+    def __init__(self, snapshot_body=SNAPSHOT, gpus=None):
         self.out = io.BytesIO()
         self.snapshot_body = snapshot_body
+        self.gpus = gpus
         self.ops = []
 
     def __enter__(self):
@@ -46,6 +56,11 @@ class FakePipe:
         if request["op"] == "GET_SENSOR_SNAPSHOT":
             self.out.write(_answer(3, 0, {"event": "SENSOR_SNAPSHOT", "body": {}}))
             self.out.write(_answer(2, seq, {"ok": True, "op": request["op"], "body": self.snapshot_body}))
+        elif request["op"] == "GET_SYSTEM_INFO" and self.gpus is None:
+            self.out.write(_answer(2, seq, {"ok": False, "op": request["op"], "error": {"code": "UNKNOWN_OPERATION"}}))
+        elif request["op"] == "GET_SYSTEM_INFO":
+            self.out.write(_answer(2, seq, {"ok": True, "op": request["op"],
+                                            "body": {"cpuName": "a CPU", "deviceName": "a PC", "gpuInfo": self.gpus}}))
         else:
             self.out.write(_answer(2, seq, {"ok": True, "op": request["op"], "body": {"server": "SensorBridge"}}))
         self.out.seek(pos)
@@ -101,6 +116,136 @@ def test_read_bridge_rejects_malformed_enveloped_snapshot(monkeypatch):
 
 def test_read_bridge_without_the_service():
     assert system.read_bridge("\\\\.\\pipe\\deephack-test-no-such-pipe") is None
+
+
+def _pipes_there(monkeypatch, *there, busy=()):
+    """A PC whose only sensor pipes are these names. The opened ones, and how often its pipes were listed."""
+    opened, listed = [], []
+
+    def fake_open(path, *args, **kwargs):
+        name = path[len(system.PIPE_DIR):]
+        opened.append(name)
+        if name in busy:
+            raise PermissionError(13, "All pipe instances are busy")
+        if name not in there:
+            raise FileNotFoundError(2, "No such file or directory")
+        return FakePipe()
+
+    def fake_listdir(path):
+        assert path == system.PIPE_DIR
+        listed.append(path)
+        return ["InitShutdown", "lsass", "jzfs_display_service_v2", *there, *busy]
+
+    monkeypatch.setattr(system, "open", fake_open, raising=False)
+    monkeypatch.setattr(system.os, "listdir", fake_listdir)
+    return opened, listed
+
+
+def test_the_sensor_service_is_found_under_the_name_of_its_version(monkeypatch):
+    """DeepCool's app 1.2.17 named the pipe jzfs_sensor_bridge_v3; deephack asked for ..._v2 alone and showed
+    "no sensor service" on a PC whose service ran (#85)."""
+    opened, listed = _pipes_there(monkeypatch, "jzfs_sensor_bridge_v3")
+    assert system.read_bridge() == SNAPSHOT and opened == ["jzfs_sensor_bridge_v3"] and not listed
+
+    opened, listed = _pipes_there(monkeypatch, "jzfs_sensor_bridge_v2")           # 1.2.16 and before
+    client = system.BridgeClient()
+    assert client.snapshot() == SNAPSHOT and client.pipe.endswith("_v2") and not listed
+    assert opened == ["jzfs_sensor_bridge_v3", "jzfs_sensor_bridge_v2"]
+    assert client.snapshot() == SNAPSHOT and len(opened) == 2                       # kept open
+
+    # a name of a later version is tried, with the requests known; an older or another one is not
+    opened, listed = _pipes_there(monkeypatch, "jzfs_sensor_bridge_v1", "jzfs_sensor_bridge_v12", "jzfs_sensor_bridge_v4",
+                                  "jzfs_sensor_bridge_v5_test")
+    assert system.read_bridge() == SNAPSHOT
+    assert opened == ["jzfs_sensor_bridge_v3", "jzfs_sensor_bridge_v2", "jzfs_sensor_bridge_v12"] and len(listed) == 1
+
+
+def test_a_pc_without_the_sensor_service_is_not_searched_every_second(monkeypatch):
+    opened, listed = _pipes_there(monkeypatch)
+    clock = [1000.0]
+    monkeypatch.setattr(system.time, "monotonic", lambda: clock[0])
+    client = system.BridgeClient()
+    for _ in range(20):
+        assert client.snapshot() is None and system.read_bridge() is None
+        clock[0] += 1.0
+    assert len(listed) == 1 and set(opened) == {"jzfs_sensor_bridge_v3", "jzfs_sensor_bridge_v2"}
+    clock[0] += system.PIPE_LOOK_SECONDS
+    assert client.snapshot() is None and len(listed) == 2
+
+    opened, listed = _pipes_there(monkeypatch)                                      # a pipe that was named is the only one asked
+    assert system.read_bridge(system.PIPE_DIR + "another") is None and opened == ["another"] and not listed
+
+    # a service that is there and has no place free is not taken for one that is missing
+    opened, listed = _pipes_there(monkeypatch, "jzfs_sensor_bridge_v2", busy=("jzfs_sensor_bridge_v3",))
+    assert system.read_bridge() is None and opened == ["jzfs_sensor_bridge_v3"] and not listed
+
+
+GPUS = [{"index": 0, "name": "an integrated one", "type": "Integrated", "memorySize": 512, "bus": "PCIe"},
+        {"index": 1, "name": "a card", "type": "Discrete", "memorySize": 16376, "bus": "PCIe"}]
+
+
+def _per_gpu(temperature, usage=None, power=None):
+    """A snapshot as DeepCool's app 1.2.17 gives it: the GPU's readings for every GPU, by the GPU's index."""
+    each = lambda values, unit: {i: {"Unit": unit, "Value": v} for i, v in (values or {}).items()}
+    data = {**SNAPSHOT, "Gpu temperature": each(temperature, "C"), "Gpu usage": each(usage, "%"),
+            "Gpu power": each(power, "W"), "Core GPU Clock": {"Unit": "-", "Value": 0}}
+    return {"event": "SENSOR_SNAPSHOT", "sessionId": "a-session",
+            "snapshot": {"collectedAtMs": 1_800_000_000_000, "sequence": 7, "data": data}}
+
+
+def test_readings_for_every_gpu_become_the_one_cards(monkeypatch):
+    """From 1.2.17 the service has each GPU reading as {"0": {...}, "1": {...}} and its app picks the GPU.
+    deephack shows the discrete card's (#85)."""
+    pipe = FakePipe(_per_gpu({"0": 45.0, "1": 62.5}, {"0": 3.0, "1": 97.0}, {"1": 280.0}), GPUS)
+    monkeypatch.setattr(system, "open", lambda *args, **kwargs: pipe, raising=False)
+    client = system.BridgeClient()
+    body = client.snapshot()
+    assert body["Gpu temperature"] == {"Unit": "C", "Value": 62.5} and body["Gpu usage"]["Value"] == 97.0
+    assert body["Gpu power"]["Value"] == 280.0 and body["CPU Temperature"] == SNAPSHOT["CPU Temperature"]
+    assert body["Core GPU Clock"] == {"Unit": "-", "Value": 0} and body["Fan list"] == SNAPSHOT["Fan list"]
+    reading = system.parse_snapshot(body, 100.0)
+    assert (reading.gpu_temp, reading.gpu_load, reading.gpu_power, reading.cpu_temp) == (62.5, 97.0, 280.0, 75.5)
+    assert pipe.ops == ["HELLO", "GET_SENSOR_SNAPSHOT", "GET_SYSTEM_INFO"]
+    assert client.snapshot()["Gpu temperature"]["Value"] == 62.5                    # the list of GPUs is asked for once,
+    assert system.read_bridge()["Gpu temperature"]["Value"] == 62.5                 # by a client made later as well
+    assert pipe.ops.count("GET_SYSTEM_INFO") == 1
+    assert system.BridgeClient._gpus[2] == [{k: g[k] for k in ("index", "type", "memorySize")} for g in GPUS]   # no names kept
+    monkeypatch.setattr(system.time, "monotonic", lambda now=system.time.monotonic(): now + system.GPUS_SECONDS + 1)
+    assert system.read_bridge()["Gpu temperature"]["Value"] == 62.5 and pipe.ops.count("GET_SYSTEM_INFO") == 2
+
+    # a reading the chosen GPU has none of is no reading, not another GPU's
+    monkeypatch.setattr(system.BridgeClient, "_gpus", None)
+    pipe = FakePipe(_per_gpu({"0": 45.0, "1": 62.5}, {"0": 3.0}), GPUS)
+    monkeypatch.setattr(system, "open", lambda *args, **kwargs: pipe, raising=False)
+    reading = system.parse_snapshot(system.read_bridge(), 100.0)
+    assert (reading.gpu_temp, reading.gpu_load, reading.gpu_power) == (62.5, None, None)
+
+
+def test_one_gpu_is_not_asked_about_and_a_service_that_tells_nothing_gets_the_first_warm_one(monkeypatch):
+    pipe = FakePipe(_per_gpu({"0": 51.0}, {"0": 12.0}), GPUS)
+    monkeypatch.setattr(system, "open", lambda *args, **kwargs: pipe, raising=False)
+    assert system.read_bridge()["Gpu temperature"]["Value"] == 51.0 and pipe.ops == ["HELLO", "GET_SENSOR_SNAPSHOT"]
+
+    pipe = FakePipe(_per_gpu({}), GPUS)                                             # a PC with no GPU the service knows
+    monkeypatch.setattr(system, "open", lambda *args, **kwargs: pipe, raising=False)
+    body = system.read_bridge()
+    assert body["Gpu temperature"] == {} and system.parse_snapshot(body, 0).gpu_temp is None
+    assert system.parse_snapshot(body, 0).cpu_temp == 75.5 and pipe.ops == ["HELLO", "GET_SENSOR_SNAPSHOT"]
+
+    pipe = FakePipe(_per_gpu({"0": 0, "2": 48.0, "10": 70.0}))                      # GET_SYSTEM_INFO refused
+    monkeypatch.setattr(system, "open", lambda *args, **kwargs: pipe, raising=False)
+    client = system.BridgeClient()
+    assert client.snapshot()["Gpu temperature"]["Value"] == 48.0
+    assert client.snapshot()["Gpu temperature"]["Value"] == 48.0 and pipe.ops.count("GET_SYSTEM_INFO") == 1
+    assert pipe.ops == ["HELLO", "GET_SENSOR_SNAPSHOT", "GET_SYSTEM_INFO", "GET_SENSOR_SNAPSHOT"]   # and the pipe stayed open
+
+    assert system.pick_gpu(["0", "1"], {}, []) == "0" and system.pick_gpu([], {}, GPUS) is None
+    assert system.pick_gpu(["0", "1"], {}, [{"index": 0, "memorySize": 8192}, {"index": 1, "memorySize": 24576}]) == "1"
+    assert system.pick_gpu(["0", "1", "2"], {}, [{"index": 1, "type": "discrete", "memorySize": 8192},
+                                                  {"index": 2, "type": "Discrete", "memorySize": 8192},
+                                                  {"index": 0, "type": "Integrated", "memorySize": 65536}]) == "1"
+    assert system.pick_gpu(["3", "4"], {"4": {"Value": 50}}, GPUS) == "4"           # a list that is of other GPUs
+    assert system.per_gpu({"Unit": "C", "Value": 60}) is None and system.per_gpu({"0": 60}) is None
 
 
 def test_parse_snapshot():

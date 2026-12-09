@@ -6,7 +6,7 @@ deephack can use them while it owns the cooler's USB interface.
 
 | Service | Executable (under `resources\service\x64\`) | Named pipe |
 | --- | --- | --- |
-| JZFS Sensor Bridge Service | `sensor-bridge\JZFSSensorBridgeServer.exe`, which starts `SensorWorker.exe` (uses the bundled `HWiNFO64.dll`) | `\\.\pipe\jzfs_sensor_bridge_v2` |
+| JZFS Sensor Bridge Service | `sensor-bridge\JZFSSensorBridgeServer.exe`, which starts `SensorWorker.exe` (uses the bundled `HWiNFO64.dll`) | `\\.\pipe\jzfs_sensor_bridge_v2`; from the app's 1.2.17 on `\\.\pipe\jzfs_sensor_bridge_v3` |
 | FanControl | `fan-control\FanControlService.exe` | `\\.\pipe\DeepcoolFanControl` |
 | JZFS Display Service | `display-service\JZFSDisplayService.exe` | `\\.\pipe\jzfs_display_service_v2` |
 
@@ -49,11 +49,43 @@ A request body is `{"op": "<OP>", "body": {}}`, a response `{"ok": true, "op": "
 The observer sends `HELLO` first; deephack does the same, then only `GET_SENSOR_SNAPSHOT`. `ageMs` in
 the events puts the readings at 0.2 to 0.4 seconds old.
 
-**Where the readings are in the answer differs by the app's version.** With v1.2.15 they are the
-answer's `body` itself. With v1.2.16 (seen on another owner's PC, 27 Nov 2026, issue #61) the body is
-`{"event": "SENSOR_SNAPSHOT", "snapshot": {"collectedAtMs": ..., "sequence": ..., "data": {...}}}` and the
-readings are `body.snapshot.data`. deephack takes either (`BridgeClient.snapshot()`); a deephack up to
-0.19.0 found no reading in the newer answer and showed noughts.
+**The pipe's name and the shape of the answer differ by the app's version.** deephack takes each of them
+(`BridgeClient` in `deephack/modes/system.py`) and hands the readings on in the shape of 1.2.15.
+
+| app | pipe | where the readings are | known from |
+| --- | --- | --- | --- |
+| 1.2.15 | `jzfs_sensor_bridge_v2` | the answer's `body` itself | the service on the machine above |
+| 1.2.16 | `jzfs_sensor_bridge_v2` | `body.snapshot.data`: the body is `{"event": "SENSOR_SNAPSHOT", "snapshot": {"collectedAtMs": ..., "sequence": ..., "data": {...}}}` | another owner's PC, 27 Nov 2026, issue #61. A deephack up to 0.19.0 found no reading there and showed noughts |
+| 1.2.17 | `jzfs_sensor_bridge_v3` | `body.snapshot.data`, and in it **every GPU reading for each GPU**: `"Gpu temperature": {"0": {"Unit": "C", "Value": 60}, "1": {...}}`, by the GPU's `index` in `GET_SYSTEM_INFO` | the app's installer, read and not run (9 Dec 2026, issue #85). A deephack up to 0.24.0 asked for `..._v2` alone and showed "no sensor service" |
+
+What is known of 1.2.17, and how:
+
+- **The name** is in the service's `config.json` and in the app's own tests (`tests/sensor-bridge.test.cjs`
+  in `app.asar`: "uses fixed endpoint constants"), and an owner with 1.2.17 saw the pipe on their PC.
+- **The framing is the same** `DCS2`, and `HELLO` now answers `{"version": 2, "snapshotVersion": 2}`: the
+  app's tests again. The app refuses a service that says another `snapshotVersion`; deephack does not look.
+- **The requests** the service's program holds as strings: `HELLO`, `GET_SENSOR_SNAPSHOT`,
+  `SUBSCRIBE_SENSOR`, `UNSUBSCRIBE_SENSOR`, `GET_SYSTEM_INFO`, `GET_GPU_LIST`, `GET_DISK_FREE_INFO`.
+  `SET_GPU`, which 1.2.15 has, is gone: the service no longer picks a GPU, the app does. The app itself
+  only subscribes now; `GET_SENSOR_SNAPSHOT`, which deephack asks, is still among the service's strings.
+- **The readings per GPU** are from the app's test of its own conversion
+  (`tests/sensor-data-coordinator.test.cjs`), which feeds it `'Gpu temperature': {'0': ..., '1': ...}`,
+  the same for `Gpu usage` and `Gpu memory usage`, and picks by the index of a GPU in the system info.
+  The CPU's, the memory's and the board's readings and `Fan list` are as before. A fan's value may now
+  be a word (`"unavailable"`) where there is no number.
+- **Not seen: an answer of the real 1.2.17 service.** deephack's side was run against a stand-in on a
+  real pipe of that name, fed this machine's readings in that shape.
+
+**Which GPU deephack shows** when there is more than one: the discrete card by `GET_SYSTEM_INFO`'s
+`gpuInfo` (`[{"index": 0, "type": "Discrete", "memorySize": 16376, "name": ..., "bus": ...}, {"index": 1,
+"type": "Integrated", "memorySize": 512, ...}]` on the machine above, with 1.2.15), with the most memory
+among several; asked once in ten minutes and only when a snapshot has more than one GPU. Without that
+list, the first GPU whose temperature is not nought. DeepCool's app shows the one chosen in its own
+settings, which deephack cannot see.
+
+**A later name still** (`jzfs_sensor_bridge_v4` and up) is tried with the same requests when none of the
+known pipes is there (`later_pipes()`): the pipes of the PC are looked through for one, at most every
+thirty seconds.
 
 **Snapshot:** 28 entries, each `{"Unit": ..., "Value": ...}` except `"Fan list"`. Values from the machine
 above:
