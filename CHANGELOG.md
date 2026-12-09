@@ -8,7 +8,7 @@ the release is cut.
 "Patch" is the direct drawing patch for the cooler's firmware. The app carries it and installs it from
 Settings; a newer one is offered there when the cooler has an older one.
 
-## Unreleased
+## 0.25.0 (2026-12-09)
 
 - **Sensor readings with DeepCool's app 1.2.17.** That version gave its sensor service another address,
   and deephack showed "no sensor service": no temperatures, no fan speeds. It is found under either
