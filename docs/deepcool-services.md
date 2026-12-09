@@ -56,7 +56,7 @@ the events puts the readings at 0.2 to 0.4 seconds old.
 | --- | --- | --- | --- |
 | 1.2.15 | `jzfs_sensor_bridge_v2` | the answer's `body` itself | the service on the machine above |
 | 1.2.16 | `jzfs_sensor_bridge_v2` | `body.snapshot.data`: the body is `{"event": "SENSOR_SNAPSHOT", "snapshot": {"collectedAtMs": ..., "sequence": ..., "data": {...}}}` | another owner's PC, 27 Nov 2026, issue #61. A deephack up to 0.19.0 found no reading there and showed noughts |
-| 1.2.17 | `jzfs_sensor_bridge_v3` | `body.snapshot.data`, and in it **every GPU reading for each GPU**: `"Gpu temperature": {"0": {"Unit": "C", "Value": 60}, "1": {...}}`, by the GPU's `index` in `GET_SYSTEM_INFO` | the app's installer, read and not run (9 Dec 2026, issue #85). A deephack up to 0.24.0 asked for `..._v2` alone and showed "no sensor service" |
+| 1.2.17 | `jzfs_sensor_bridge_v3` | `body.snapshot.data`, and in it **every GPU reading for each GPU**: `"Gpu temperature": {"0": {"Unit": "C", "Value": 60}, "1": {...}}`, by the GPU's `index` in `GET_SYSTEM_INFO` | the app's installer, read and not run (9 Dec 2026, issue #85), and an owner's PC, where deephack 0.25.0 reads it. A deephack up to 0.24.0 asked for `..._v2` alone and showed "no sensor service" |
 
 What is known of 1.2.17, and how:
 
@@ -73,8 +73,13 @@ What is known of 1.2.17, and how:
   the same for `Gpu usage` and `Gpu memory usage`, and picks by the index of a GPU in the system info.
   The CPU's, the memory's and the board's readings and `Fan list` are as before. A fan's value may now
   be a word (`"unavailable"`) where there is no number.
-- **Not seen: an answer of the real 1.2.17 service.** deephack's side was run against a stand-in on a
-  real pipe of that name, fed this machine's readings in that shape.
+- **On a PC that has 1.2.17 it works** (9 Dec 2026, the owner who reported #85, as they tell it: a
+  Ryzen 5 5600 and an RTX 5060, deephack 0.25.0): the CPU's and the GPU's temperature are shown and "no
+  sensor service" is gone. That PC has one GPU. Before that, deephack's side had been run against a
+  stand-in on a real pipe of that name, fed this machine's readings in that shape.
+- **Not seen: a real 1.2.17 service on a PC with more than one GPU**, which is where deephack asks for
+  the list of GPUs and picks one. No answer of that service has been read here either: what is known of
+  its shape is from the app's files.
 
 **Which GPU deephack shows** when there is more than one: the discrete card by `GET_SYSTEM_INFO`'s
 `gpuInfo` (`[{"index": 0, "type": "Discrete", "memorySize": 16376, "name": ..., "bus": ...}, {"index": 1,
