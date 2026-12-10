@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import av
 import pytest
+from PIL import Image
 
 from deephack import musicvideo
 from deephack.modes import now_playing, video
@@ -344,6 +345,29 @@ def test_over_the_whole_screen_it_is_the_video_and_nothing_else(tmp_path, monkey
     mode, world = make(tmp_path, monkeypatch, {"video": "screen"})
     pictures = asyncio.run(steps(mode, world, 8))
     assert pictures[-1].getpixel((5, 5)) == pictures[-1].getpixel((470, 630)) != (0, 0, 0)       # the frame, edge to edge
+
+
+@pytest.mark.parametrize("how, where", [("screen", (240, 20)), ("cover", None)])
+def test_a_video_in_a_wide_format_is_shown_without_its_black_bars(tmp_path, monkeypatch, how, where):
+    mode, world = make(tmp_path, monkeypatch, {"video": how})
+    made = mode._make_player
+
+    def player(*args, **kwargs):                                             # a picture of 640 x 264 between two bars
+        clip = made(*args, **kwargs)
+        img = Image.new("RGB", (640, 360), (0, 0, 0))
+        img.paste((220, 180, 40), (0, 48, 640, 312))
+        clip.frame = av.VideoFrame.from_image(img).reformat(format="yuv420p")
+        return clip
+
+    mode._make_player = player
+    pictures = asyncio.run(steps(mode, world, 30))                           # a second and a half
+    if where is None:
+        x, top, size = now_playing.cover_box("full", True)
+        where = (x + size // 2, top + 12)                                    # near the upper edge of where the cover is
+    assert "music video" in mode.status and len(world.clips) == 1
+    with_bars = [p for p in pictures if p.getpixel(where) == (0, 0, 0)]
+    assert with_bars and min(pictures[-1].getpixel(where)[:2]) > 150         # as it is, and half a second on without them
+    assert pictures.index(with_bars[-1]) < len(pictures) - 5                 # ... from then on
 
 
 @pytest.mark.parametrize("found", [None, OSError("no net")])

@@ -42,6 +42,11 @@ How it works:
   Against YouTube on 4 Dec 2026: closed at 1:02 of ten minutes, the next picture was from 1:02, 1.3 s
   after the mode was made; a place 1:02:05 into a video of two hours, 4 s.
 
+- **Black bars that are part of the video's picture are cut off** (`Bars`; a setting leaves them). A film
+  in a wide format is a picture of 1280 x 536 in a frame of 1280 x 720, and filling the screen with the
+  frame leaves a sixth of the screen black above it and a sixth below. The bars are found from the frames
+  as they play, and it is the picture between them that fills the screen or is shown whole.
+
 Not done: the turn that phone videos ask for (one filmed upright plays on its side).
 """
 from __future__ import annotations
@@ -279,9 +284,11 @@ def _even(value: float) -> int:
     return max(2, round(value / 2) * 2)
 
 
-def picture(frame, fit: str = "fill", size: tuple[int, int] = (W, H)) -> Image.Image:
+def picture(frame, fit: str = "fill", size: tuple[int, int] = (W, H), box: tuple[int, int, int, int] | None = None) -> Image.Image:
     """A decoded frame as the screen's picture: filling it (the middle of a wider picture) or whole, with bars.
-    `size`: another size than the screen's, for a picture that is part of one.
+    `size`: another size than the screen's, for a picture that is part of one. `box`: the part of the frame
+    that is the video's picture, (left, top, width, height), where the rest of it is black bars (`Bars`):
+    that part alone is what fills the screen, or is shown whole.
 
     Cut and scaled by ffmpeg's filters while it is still YUV, and only the 480 x 640 that are left are
     turned into RGB: 1.3 ms of CPU for a frame of 854 x 480. (Scaling the whole frame up first and
@@ -289,7 +296,7 @@ def picture(frame, fit: str = "fill", size: tuple[int, int] = (W, H)) -> Image.I
     import av
 
     W, H = size                                  # noqa: N806  (the size asked for, under the names used below)
-    key = (frame.width, frame.height, frame.format.name, fit, size)
+    key = (frame.width, frame.height, frame.format.name, fit, size, box)
     with _graphs_lock:
         if key not in _graphs:
             if len(_graphs) > 8:
@@ -300,14 +307,17 @@ def picture(frame, fit: str = "fill", size: tuple[int, int] = (W, H)) -> Image.I
                                                  # them: 210 idle threads after seven sizes of video on a PC with 32
             source = graph.add_buffer(width=frame.width, height=frame.height, format=frame.format,
                                       time_base=frame.time_base or Fraction(1, 1000))
+            left, top, wide, tall = box or (0, 0, frame.width, frame.height)
             if fit == "fill":
-                scale = max(W / frame.width, H / frame.height)
-                steps = [("crop", f"{min(frame.width, _even(W / scale))}:{min(frame.height, _even(H / scale))}"),
+                scale = max(W / wide, H / tall)
+                w, h = min(wide, _even(W / scale)), min(tall, _even(H / scale))
+                steps = [("crop", f"{w}:{h}:{left + (wide - w) // 2}:{top + (tall - h) // 2}"),
                          ("scale", f"{W}:{H}:flags=bilinear")]
             else:
-                scale = min(W / frame.width, H / frame.height)
-                steps = [("scale", f"{min(W, _even(frame.width * scale))}:{min(H, _even(frame.height * scale))}:flags=bilinear"),
-                         ("pad", f"{W}:{H}:(ow-iw)/2:(oh-ih)/2:black")]
+                scale = min(W / wide, H / tall)
+                steps = [("crop", f"{wide}:{tall}:{left}:{top}")] if box else []
+                steps += [("scale", f"{min(W, _even(wide * scale))}:{min(H, _even(tall * scale))}:flags=bilinear"),
+                          ("pad", f"{W}:{H}:(ow-iw)/2:(oh-ih)/2:black")]
             last = source
             for name, arguments in steps + [("buffersink", None)]:
                 step = graph.add(name, arguments)
@@ -331,6 +341,148 @@ def _image(frame) -> Image.Image:
         return frame.to_image(threads=1)
     except TypeError:                            # a PyAV that cannot be told
         return frame.to_image()
+
+
+# The black bars that are part of a video's own picture (Bars)
+BLACK = 24                  # brightness (of 255) up to which a pixel is black: a bar is 16 in most videos and 0 in some,
+                            # with a little noise from the compression. (What ffmpeg's cropdetect takes too. A plain
+                            # blue is no brighter than 32 until it is two thirds of the way up: not 32, then.)
+LIT = 2                     # a row or a column with this much light in it (of 255: 0.6 % of its pixels) is not bar
+WIDE = 0.5                  # ... and with light over this much of the picture's width or height it is picture for sure
+BARS_EVERY = 0.25           # seconds between two looks at a video's frames
+BARS_FIRST = 0.5            # seconds for which the looks must agree before bars are cut off
+BARS_QUIET = 6.0            # seconds for which bars must have been black before they are cut off: a video that begins
+                            # with a picture over the whole frame and goes on in a wide format
+BARS_QUIET_AFTER = 30.0     # ... and once something has shown in bars that were cut off (a film's subtitles)
+BARS_MOST = 0.375           # of the frame's width or height: the most a bar is taken to be. (An upright video in a
+                            # wide frame has 34 % at each side; a line of words on black is not a picture with bars.)
+BARS_SLACK = 2              # light this many pixels into a bar is the bar's edge, not something in it
+_LIT = [0] * (BLACK + 1) + [255] * (255 - BLACK)
+
+
+def _brightness(frame) -> Image.Image:
+    """How bright the frame is, pixel by pixel ("L"). For the usual kinds of frame that is their first
+    plane as it is, and nothing is copied."""
+    form = frame.format
+    first = form.components[0]
+    if form.is_rgb or first.bits != 8 or first.plane != 0 or not (form.is_planar or len(form.components) == 1):
+        try:
+            frame = frame.reformat(format="gray", threads=1)         # (one thread: see `_image`)
+        except TypeError:
+            frame = frame.reformat(format="gray")
+    plane = frame.planes[0]
+    return Image.frombuffer("L", (frame.width, frame.height), plane, "raw", "L", plane.line_size, 1)
+
+
+def lit(frame) -> tuple | None:
+    """Where a frame has light: the rows and columns at its four edges that have none (left, top, right,
+    bottom), and after those how far in from each edge the first row or column is that has light over
+    half of the lit part's width or height: at a picture's edge that is the same row, and in a dark
+    scene, or with words on black, it is not. None: a frame with no light in it."""
+    width, height = frame.width, frame.height
+    mask = _brightness(frame).point(_LIT)
+    rows, columns = mask.reduce((width, 1)).tobytes(), mask.reduce((1, height)).tobytes()
+
+    def dark(line) -> int | None:                # how many at the beginning have no light
+        return next((i for i, light in enumerate(line) if light >= LIT), None)
+
+    left, top = dark(columns), dark(rows)
+    if left is None or top is None:
+        return None
+    right, bottom = dark(reversed(columns)), dark(reversed(rows))
+
+    def wide(line, begin: int, end: int, across: int, whole: int) -> int:
+        least = 255 * WIDE * across / whole
+        return next((i for i in range(begin, len(line) - end) if line[i] >= least), len(line))
+
+    wide_rows, wide_columns = width - left - right, height - top - bottom
+    return (left, top, right, bottom,
+            wide(columns, left, right, wide_columns, height), wide(rows, top, bottom, wide_rows, width),
+            wide(columns[::-1], right, left, wide_columns, height), wide(rows[::-1], bottom, top, wide_rows, width))
+
+
+class Bars:
+    """The black bars that are part of a video's own picture, found while it plays: a film in a wide
+    format has them above and below, an upright or an old video at its sides. `box(frame)` is the part of
+    the frame that is picture, for `picture()`; None while it is all of it.
+
+    It looks at a frame four times a second (`lit`). Bars are what has been black at two opposite edges,
+    as much at one as at the other, in every look of the last six seconds, with a picture that begins as
+    a straight line at both: its first row has light over half its width in one of the looks. So a dark
+    scene makes no bars and takes none away, and neither does a night sky over a lit street. They are
+    cut off half a second after the first look when the video begins with them, and six seconds after a
+    picture that filled the frame (a studio's sign before a film).
+
+    Something that shows in bars which were cut off (subtitles, a scene in another format, a picture
+    that fills the frame after all) gives the frame back at the next look, as far as it has light: what
+    is left of the bars is what that look leaves black. After that the bars must be black for half a
+    minute before more is cut off again, so a film with subtitles in its bars keeps them.
+
+    Where a bar ends is not the same row in every scene (a dark one has its first lit row further in),
+    and a picture that moved by two rows every time would twitch: light a row or two into a bar is taken
+    for its edge, and the bars only become larger by more than a hundredth of the frame."""
+
+    def __init__(self, clock=time.monotonic):
+        self._clock = clock
+        self._size: tuple[int, int] | None = None
+        self._start()
+
+    def _start(self) -> None:
+        self._looks: deque = deque()             # (when, what `lit` said)
+        self._cut = [0, 0]                       # pixels that are bar at each side: left and right, top and bottom
+        self._quiet = BARS_QUIET
+        self._looked = self._moved = float("-inf")
+
+    def box(self, frame) -> tuple[int, int, int, int] | None:
+        """The frame's picture without its bars: (left, top, width, height). The frame is looked at when
+        it is time for that."""
+        size, now = (frame.width, frame.height), self._clock()
+        if size != self._size:                   # another video, or the same in another size
+            self._size = size
+            self._start()
+        if now - self._looked >= BARS_EVERY:
+            self._looked = now
+            look = lit(frame)
+            if look is not None:
+                self._note(now, look)
+        across, down = self._cut
+        return (across, down, size[0] - 2 * across, size[1] - 2 * down) if across or down else None
+
+    def _edge(self, axis: int) -> int:
+        """Pixels within which a picture begins where its bar ends; and what counts as more or less of a bar."""
+        return max(3, self._size[axis] // 100)
+
+    def _sure(self, look) -> list[int]:
+        """The bars one look (or the least of several) shows: their size in pixels at the left and right,
+        and at the top and bottom, in even numbers; 0 where there are none."""
+        cut = []
+        for axis in (0, 1):
+            bar = min(look[axis], look[axis + 2])
+            if bar > BARS_MOST * self._size[axis]:           # what is lit is too small to be a video's picture: words
+                return [0, 0]                                # on black, a sign. Nothing about it is believed
+            cut.append(bar + bar % 2 if max(look[axis + 4], look[axis + 6]) <= bar + self._edge(axis) else 0)
+        return cut
+
+    def _note(self, now: float, look: tuple) -> None:
+        for axis in (0, 1):
+            cut, edge, seen = self._cut[axis], self._edge(axis), min(look[axis], look[axis + 2])
+            if seen < cut - BARS_SLACK:          # light where bars were cut off: they end where it begins
+                self._cut[axis] = seen + seen % 2 if seen > edge else 0
+                if seen < cut - edge:            # (and it is not their edge in another scene)
+                    self._quiet = BARS_QUIET_AFTER
+        looks = self._looks
+        while looks and now - looks[0][0] > self._quiet:
+            looks.popleft()
+        least = [min(values) for values in zip(*(seen for _, seen in looks))] if looks else None
+        if least is None or any(look[side] < least[side] - BARS_SLACK for side in range(4)):
+            self._moved = now                    # this look has less bar than those before it: not settled yet
+        looks.append((now, look))
+        if now - self._moved < BARS_FIRST:
+            return
+        sure = self._sure([min(values) for values in zip(*(seen for _, seen in looks))])
+        for axis in (0, 1):
+            if sure[axis] > self._cut[axis] + self._edge(axis):
+                self._cut[axis] = sure[axis]
 
 
 def brief(error: Exception) -> str:
@@ -690,6 +842,10 @@ class Video(Mode):
                      "plays, not downloaded, and starts again at its end."),
         Setting("fit", "Picture", "choice", "fill", (("fill", "Fill the screen"), ("fit", "The whole picture, with bars")),
                 hint="A wide picture fills the screen with its middle."),
+        Setting("bars", "Black bars in the video", "choice", "cut", (("cut", "Cut them off"), ("keep", "Leave them")), live=True,
+                hint="Some videos have black bars as part of their picture: above and below a film in a wide format, at "
+                     "the sides of an upright one. They are found as the video plays, and what is between them fills the "
+                     "screen (or is shown whole). When something shows in them, subtitles for one, they are back."),
         SOUND, PAUSE_KEY, BACK_KEY, FORWARD_KEY, MUTE_KEY,
     )
     keeps_place = True                           # a video goes on where it was when it was last played (Places)
@@ -699,6 +855,7 @@ class Video(Mode):
         self._make_player = player
         self._player: Player | None = None
         self._places = Places(config_dir() / PLACES_NAME) if self.keeps_place else None
+        self._bars = Bars()                      # the black bars the video has in its picture, as far as they are known
         self._noted = (0.0, 0.0)                 # when the video's place was last written down, and what it was
         self._shown = 0                          # number of the frame handed over last
         self._still = False                      # the one picture for a cooler that cannot be drawn on has been made
@@ -770,6 +927,11 @@ class Video(Mode):
             self._places.keep(player.source, at, player.duration)
         self._noted = (time.monotonic(), at)
 
+    def _picture(self, frame) -> Image.Image:
+        """A frame as the screen's picture, without the black bars that are part of it where that is wanted."""
+        box = self._bars.box(frame) if self.values.get("bars") == "cut" else None
+        return picture(frame, self.values["fit"], box=box)
+
     async def frame(self) -> Image.Image | None:
         source = self._source()
         self.tick = TICK if self.direct else None
@@ -807,7 +969,7 @@ class Video(Mode):
             self._still = True
             player.stop()
             self.status = "One picture: playing it needs direct drawing"
-            return await asyncio.to_thread(picture, frame, self.values["fit"])
+            return await asyncio.to_thread(self._picture, frame)
         self._still = False
         length = f" of {clock_text(player.duration)}" if player.duration else ""
         self.status = f"{name} · {clock_text(player.position)}{length}{' · paused' if self._paused else ''}{self._sound_note()}"
@@ -815,7 +977,7 @@ class Video(Mode):
             return None
         self._shown = seq
         self.quality = quality_for(self.quality, self.sent_bytes, player.rate, self.fast, self.turn)
-        return await asyncio.to_thread(picture, frame, self.values["fit"])
+        return await asyncio.to_thread(self._picture, frame)
 
     async def close(self) -> None:
         if self._player is not None:

@@ -8,6 +8,13 @@ the release is cut.
 "Patch" is the direct drawing patch for the cooler's firmware. The app carries it and installs it from
 Settings; a newer one is offered there when the cooler has an older one.
 
+## Unreleased
+
+- **Video: the black bars in a video's own picture are cut off.** A film in a wide format has them above
+  and below its picture. deephack finds them as the video plays and fills the screen with the picture
+  alone, half a second in. Subtitles in them bring them back. *Black bars in the video* on the mode's
+  page leaves them. Now Playing's music video loses them too.
+
 ## 0.25.0 (2026-12-09)
 
 - **Sensor readings with DeepCool's app 1.2.17.** That version gave its sensor service another address,

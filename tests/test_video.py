@@ -9,7 +9,7 @@ import time
 import types
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from deephack import device, engine
 from deephack.config import Config
@@ -68,6 +68,110 @@ def test_a_frame_fills_the_screen_or_is_shown_whole(clip):
     assert fill.getpixel((380, 320))[2] > 40 and fill.getpixel((240, 5))[0] + fill.getpixel((240, 5))[2] > 40   # ... to the edge
     assert fit.getpixel((240, 20)) == (0, 0, 0) and fit.getpixel((240, 620)) == (0, 0, 0)      # bars above and below
     assert fit.getpixel((20, 320))[0] > 40 and fit.getpixel((460, 320))[2] > 40                 # and all of its width
+
+
+def boxed(across=0, down=0, size=SIZE, light=200, more=None):
+    """A frame with a bright picture inside black bars: `across` pixels of bar at the left and at the right,
+    `down` at the top and at the bottom. `more(draw)` paints over it."""
+    img = Image.new("RGB", size, (0, 0, 0))
+    img.paste((light, light // 2, light), (across, down, size[0] - across, size[1] - down))
+    if more is not None:
+        more(ImageDraw.Draw(img))
+    return av.VideoFrame.from_image(img).reformat(format="yuv420p")
+
+
+def test_the_part_of_a_frame_that_is_picture_fills_the_screen_or_is_shown_whole():
+    wide = boxed(down=24)                                      # a film in a wide format: 320 x 132 between two bars
+    with_bars, without = video.picture(wide, "fill"), video.picture(wide, "fill", box=(0, 24, 320, 132))
+    assert with_bars.getpixel((240, 40)) == (0, 0, 0) and with_bars.getpixel((240, 600)) == (0, 0, 0)
+    assert without.size == (480, 640) and min(without.getpixel((240, 2))) > 60 and min(without.getpixel((240, 637))) > 60
+    old = boxed(across=40)                                     # 4:3 in a wide frame: 240 x 180
+    with_bars, without = video.picture(old, "fit"), video.picture(old, "fit", box=(40, 0, 240, 180))
+    assert with_bars.getpixel((30, 320)) == (0, 0, 0) and with_bars.getpixel((240, 150)) == (0, 0, 0)       # 480 x 270, bars in it
+    assert min(without.getpixel((3, 320))) > 60 and min(without.getpixel((240, 150))) > 60                  # 480 x 360, all picture
+    assert without.getpixel((240, 130)) == (0, 0, 0)           # (the screen's own bars, above and below it)
+    upright = boxed(across=110)                                # an upright video in a wide frame: its width fills the screen's
+    cut = video.picture(upright, "fill", box=(110, 0, 100, 180))
+    assert min(cut.getpixel((3, 320))) > 60 and min(cut.getpixel((476, 5))) > 60
+    assert video.picture(upright, "fill").getpixel((20, 320)) == (0, 0, 0)
+
+
+def test_a_look_at_a_frame_says_where_it_has_light():
+    assert video.lit(boxed(down=24)) == (0, 24, 0, 24, 0, 24, 0, 24)       # the bars, and the picture begins right after them
+    assert video.lit(boxed(across=40, down=10)) == (40, 10, 40, 10, 40, 10, 40, 10)
+    assert video.lit(boxed(light=0)) is None                               # a black frame
+    assert video.lit(boxed(size=(322, 182), down=24))[:4] == (0, 24, 0, 24)        # a size whose rows are padded in memory
+    disc = video.lit(boxed(light=0, more=lambda d: d.ellipse([0, 20, 319, 159], fill=(220, 220, 220))))
+    assert disc[1] in (20, 21) and disc[3] in (20, 21)                     # light from here on, top and bottom,
+    assert disc[5] >= 28 and disc[7] >= 28                                 # ... but over half the width only further in
+    ten_bits = boxed(down=24).reformat(format="yuv420p10le")               # a kind of frame whose first plane is not bytes
+    assert video.lit(ten_bits) == (0, 24, 0, 24, 0, 24, 0, 24)
+    assert video.lit(boxed(down=24).reformat(format="rgb24"))[:4] == (0, 24, 0, 24)
+
+
+def watched(bars, now, frame, seconds):
+    """Hand it the frame for so long, four times a second as a video would; the picture's part at the end."""
+    box, until = bars.box(frame), now[0] + seconds
+    while now[0] < until:
+        now[0] += 0.25
+        box = bars.box(frame)
+    return box
+
+
+def test_the_bars_in_a_videos_picture_are_found_as_it_plays():
+    now = [100.0]
+    bars = video.Bars(clock=lambda: now[0])
+    wide, black = boxed(down=24), boxed(light=0)
+    assert bars.box(wide) is None                              # one look is not enough
+    now[0] += 0.1
+    assert bars.box(wide) is None and len(bars._looks) == 1    # (nor is every frame looked at)
+    assert watched(bars, now, wide, 0.5) == (0, 24, 320, 132)  # half a second of it is
+    assert watched(bars, now, black, 20) == (0, 24, 320, 132)  # a dark scene takes no bars away,
+    words = boxed(light=0, more=lambda d: d.rectangle([120, 84, 199, 95], fill=(255, 255, 255)))
+    assert watched(bars, now, words, 20) == (0, 24, 320, 132)  # nor do words on black make more of them
+    assert watched(video.Bars(clock=lambda: now[0]), now, words, 20) is None       # (or any, in a video that begins so)
+    assert watched(bars, now, boxed(down=22), 1) == (0, 24, 320, 132)      # a row or two more of picture in another scene: as it was,
+    assert watched(bars, now, boxed(down=26), 20) == (0, 24, 320, 132)     # and so with a row or two less
+    assert watched(bars, now, boxed(down=21), 0.25) == (0, 22, 320, 136)   # three are given back
+    both = video.Bars(clock=lambda: now[0])
+    assert watched(both, now, boxed(across=40, down=11), 1) == (40, 12, 240, 156)  # all four sides, in even numbers
+    assert watched(both, now, boxed(across=20, down=11, size=(640, 360)), 0.25) is None        # another size: from the beginning
+    assert watched(both, now, boxed(across=20, down=11, size=(640, 360)), 0.5) == (20, 12, 600, 336)
+
+
+def test_a_dark_edge_is_not_a_bar():
+    now = [100.0]
+
+    def after(frame, seconds=20):
+        return watched(video.Bars(clock=lambda: now[0]), now, frame, seconds)
+
+    assert after(boxed()) is None                                                  # a picture over the whole frame
+    assert after(boxed(more=lambda d: d.rectangle([0, 0, 319, 39], fill=(0, 0, 0)))) is None       # a night sky over it
+    assert after(boxed(light=0, more=lambda d: d.ellipse([0, 20, 319, 159], fill=(220, 220, 220)))) is None     # a lit circle
+    assert after(boxed(down=80)) is None                                           # a strip too thin to be a picture
+    assert after(boxed(down=66)) == (0, 66, 320, 48)                               # (this much is one)
+    assert after(boxed(down=1)) is None                                            # and one dark row is no bar
+
+
+def test_bars_come_after_a_picture_that_filled_the_frame_and_go_when_something_shows_in_them():
+    now = [100.0]
+    bars = video.Bars(clock=lambda: now[0])
+    full, wide = boxed(), boxed(down=24)
+    assert watched(bars, now, full, 3) is None                 # a studio's sign, over the whole frame
+    assert watched(bars, now, wide, video.BARS_QUIET - 0.5) is None        # then the film: its bars must be black a while
+    assert watched(bars, now, wide, 1) == (0, 24, 320, 132)
+    subtitle = boxed(down=24, more=lambda d: d.rectangle([100, 162, 219, 170], fill=(255, 255, 255)))
+    assert bars.box(wide) == (0, 24, 320, 132)
+    words = (0, 10, 320, 160)                                  # words in the lower bar, down to nine rows from the edge:
+    assert watched(bars, now, subtitle, 0.25) == words         # at the next look the bars end where the words do,
+    assert watched(bars, now, wide, 25) == words               # and are not cut off again six seconds later,
+    assert watched(bars, now, subtitle, 1) == words
+    assert watched(bars, now, wide, video.BARS_QUIET_AFTER - 1) == words   # ... but when they have been black for half a minute
+    assert watched(bars, now, wide, 1.5) == (0, 24, 320, 132)
+    assert watched(bars, now, boxed(down=10), 0.25) == (0, 10, 320, 160)   # a scene with thinner bars: those, at once
+    assert watched(bars, now, full, 0.25) is None              # and one with none: none
+    assert watched(bars, now, boxed(down=3), 20) is None       # (three rows of 180 are not worth a cut, four are)
+    assert watched(bars, now, boxed(down=4), 40) == (0, 4, 320, 172)
 
 
 def test_the_player_keeps_time_and_starts_again_at_the_end(clip):
@@ -398,6 +502,63 @@ def test_the_mode_plays_when_pictures_are_drawn(clip):
     assert mode.status.startswith("A clip · 0:0") and mode.status.endswith(" of 0:02")
 
 
+@pytest.fixture(scope="module")
+def film(tmp_path_factory):
+    """Two seconds of a video with its picture between two black bars, as a film in a wide format has them."""
+    path = tmp_path_factory.mktemp("video") / "A film.mp4"
+    with av.open(str(path), "w") as out:
+        stream = out.add_stream("mpeg4", rate=FPS)
+        stream.width, stream.height, stream.pix_fmt = *SIZE, "yuv420p"
+        for i in range(FPS * SECONDS):
+            img = Image.new("RGB", SIZE, (0, 0, 0))
+            img.paste((200, 120 + i, 60), (0, 24, SIZE[0], SIZE[1] - 24))
+            for packet in stream.encode(av.VideoFrame.from_image(img)):
+                out.mux(packet)
+        for packet in stream.encode():
+            out.mux(packet)
+    return path
+
+
+def test_the_mode_cuts_the_bars_off_a_videos_picture_unless_it_is_to_leave_them(film):
+    def top(picture):                                          # how bright the picture is near its upper edge
+        return max(picture.getpixel((240, 30)))
+
+    async def watch(**values):
+        mode = Video({"source": str(film), **values})
+        mode.direct = True
+
+        async def pictures(count, until=None):
+            """So many of the mode's pictures, or those up to the first that `until` holds for."""
+            seen, late = [], time.monotonic() + 20
+            while time.monotonic() < late and len(seen) < count:
+                img = await mode.frame()
+                if img is not None:
+                    seen.append(img)
+                    if until is not None and until(img):
+                        break
+                await asyncio.sleep(mode.tick)
+            return seen
+
+        first = await pictures(60, until=(lambda img: top(img) > 150) if mode.values["bars"] == "cut" else None)
+        mode.values["bars"] = "keep"                           # (the setting reaches a mode that runs: the video goes on)
+        kept = await pictures(5)
+        mode.values["bars"] = "cut"
+        again = await pictures(5) if first and top(first[-1]) > 150 else []
+        await mode.close()
+        return first, kept, again
+
+    first, kept, again = run(watch())
+    assert top(first[0]) < 40                                  # as the video is, until its bars are known,
+    assert 2 <= len(first) <= 30 and top(first[-1]) > 150      # and half a second on the picture alone, from edge to edge
+    assert len(kept) == 5 and all(top(picture) < 40 for picture in kept)
+    assert len(again) == 5 and all(top(picture) > 150 for picture in again)        # (what was found is not forgotten meanwhile)
+    setting = {s.key: s for s in Video.settings}["bars"]
+    assert setting.default == "cut" and setting.live and [value for value, _ in setting.choices] == ["cut", "keep"]
+    assert "bars" not in {s.key for s in BY_ID["tiktok"].settings}
+    first, kept, again = run(watch(bars="keep"))
+    assert len(first) == 60 and all(top(picture) < 40 for picture in first + kept)
+
+
 def test_a_cooler_that_stores_gets_one_picture_and_the_reason(clip):
     async def watch():
         mode = Video({"source": str(clip)})
@@ -499,10 +660,14 @@ def test_a_thread_that_makes_pictures_gets_no_threads_of_its_own():
     for plane in frame.planes:
         plane.update(bytes(plane.buffer_size))
     one = video.picture(frame, "fill")                       # (the filters for this size are made: not counted)
+    deep = av.VideoFrame(854, 480, "yuv420p10le")            # ten bits a pixel: turned into eight to be looked at for bars
+    for plane in deep.planes:
+        plane.update(bytes(plane.buffer_size))
     before, during = native_threads(), []
 
     def work() -> None:
         assert video.picture(frame, "fill").tobytes() == one.tobytes()
+        assert video.lit(deep) is None and video.lit(frame) is None
         during.append(native_threads())
 
     worker = threading.Thread(target=work)

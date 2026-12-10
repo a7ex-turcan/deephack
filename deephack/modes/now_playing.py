@@ -122,10 +122,11 @@ def _round_corners(size: int) -> Image.Image:
     return mask
 
 
-def put_clip(canvas: Image.Image, frame, layout: str, compact: bool) -> None:
-    """A frame of the music video where the cover is: its middle, as a square with the cover's corners."""
+def put_clip(canvas: Image.Image, frame, layout: str, compact: bool, box: tuple[int, int, int, int] | None = None) -> None:
+    """A frame of the music video where the cover is: its middle, as a square with the cover's corners.
+    `box`: the part of the frame that is picture, where the video has black bars in it (video.Bars)."""
     x, top, size = cover_box(layout, compact)
-    canvas.paste(video.picture(frame, "fill", (size, size)), (x, top), _round_corners(size))
+    canvas.paste(video.picture(frame, "fill", (size, size), box), (x, top), _round_corners(size))
 
 
 def render_base(track: Track, layout: str = "full", compact: bool = False) -> Image.Image:
@@ -275,6 +276,7 @@ class NowPlaying(Mode):
         self._found = musicvideo.Found(config_dir() / "music-videos.json")
         self._find, self._resolve, self._make_player = musicvideo.find, video.resolve, video.Player
         self._clip = None                                  # the video's player, while a video plays
+        self._bars = video.Bars()                          # the black bars that video has in its picture (cut off)
         self._clip_key: str | None = None                  # the track the rest of these is about
         self._link: str | None = None                      # its video: None not known yet, "" there is none
         self._finding: asyncio.Future | None = None        # the search for it, while it runs
@@ -413,6 +415,7 @@ class NowPlaying(Mode):
                 return None
             self._clip = self._make_player(self._link, resolve=self._address, on_end=self._ended, speaker=None,
                                            follow=self._video_time)
+            self._bars = video.Bars(lambda: time.monotonic())
             self._clip.seek(at + OPENING)
             self._sought = now
         clip = self._clip
@@ -482,14 +485,15 @@ class NowPlaying(Mode):
             if look == self._look:
                 return None
             self._look, self._shown = look, key
+            box = self._bars.box(clip[1])                  # a video in a wide format: without the bars it has for that
             if how == "screen":
-                picture = video.picture(clip[1], "fill")
+                picture = video.picture(clip[1], "fill", box=box)
             else:
                 of = (key, layout, progress is not None)
                 if self._base is None or self._base[0] != of:
                     self._base = (of, render_base(track, layout, compact=progress is not None))
                 picture = self._base[1].copy()
-                put_clip(picture, clip[1], layout, progress is not None)
+                put_clip(picture, clip[1], layout, progress is not None, box)
                 if progress is not None:
                     draw_progress(picture, *progress)
             self._last = picture
