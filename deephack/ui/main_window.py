@@ -459,6 +459,15 @@ class MainWindow(QMainWindow):
         self.runtimeFound.connect(self._on_runtime_found)
         self.runtimeFetched.connect(self._on_runtime_fetched)
         self._refresh_runtime()
+        # ... and a YouTube login, for when YouTube takes this PC for a bot
+        browser = ytdlp.default_browser()
+        self._login_switch = self._switch_row(
+            ll, "Sign in with your browser",
+            "Now and then YouTube takes a PC for a bot and refuses it every video, for hours. With this on, deephack "
+            f"then asks with the YouTube login of your default browser ({browser[1] if browser else 'none that can be read'}), "
+            "for an hour at a time: it needs that browser signed in to YouTube, and the JavaScript above. Your cookies go "
+            "to YouTube alone. Google may frown on an account used this way: one that is not your main one is safer.",
+            bool(self.config.get("youtube_login")), lambda on: self.config.set("youtube_login", on))
         cards.addWidget(links)
 
         # what the cooler's screen runs, and the way to the firmware that draws straight from USB

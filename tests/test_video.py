@@ -236,7 +236,9 @@ def test_a_video_youtube_stops_giving_is_asked_for_less_often_and_the_cooler_say
         return str(clip), {}, "From the net", None
 
     monkeypatch.setattr(video, "resolve", resolve)
-    said = message("From the net", f"Cannot play it: {video.BOT}").tobytes()
+    monkeypatch.setattr(video.ytdlp, "login", lambda: False)  # "Sign in with your browser" is off
+    words = ("From the net", f"Cannot play it: {video.BOT}. Settings can sign in with your browser")
+    said = message(*words).tobytes()
 
     async def watch():
         mode = drawn("https://www.youtube.com/watch?v=abc")
@@ -262,7 +264,7 @@ def test_a_video_youtube_stops_giving_is_asked_for_less_often_and_the_cooler_say
     at = kinds.index("said")
     assert kinds[:at] and set(kinds[:at]) == {"video"} and kinds[at + 1:] and set(kinds[at + 1:]) == {"video"}
     assert seen[at][1] >= video.SAID_AFTER                      # not for one failure alone
-    assert placeholders[at] == ("From the net", f"Cannot play it: {video.BOT}")    # (and no "Update now": no help here)
+    assert placeholders[at] == words                           # what helps (and no "Update now": that does not)
     tries = [t for t in asked if t >= refused]
     gaps = [b - a for a, b in zip(tries, tries[1:])]
     assert len(gaps) >= 3 and gaps[0] < 0.25 and 0.15 < gaps[1] < 0.4

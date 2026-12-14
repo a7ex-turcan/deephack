@@ -51,6 +51,15 @@ again. Found the same evening, with a video of two hours.
   version before it is kept. deephack fetches none by itself: links play without it today.
 - With no runtime on the PC everything is as it was, and with one as well for as long as the first way answers.
 
+**YouTube's check for bots** (14 Dec 2026). YouTube may take a PC's address for a bot's, one that many
+share behind their provider for one, and then refuses it every video ("Sign in to confirm you're not a
+bot") for hours; its search still answers. A request with a YouTube login gets through. "Sign in with
+your browser" in Settings (`login`, off unless turned on) has `extract()` ask once more with the cookies
+of the PC's default browser when YouTube says that, and for an hour after: tried on that day with
+Firefox's, the video that was refused came, with yt-dlp 2026.12.12 and Node 22 to run YouTube's
+JavaScript (without a runtime: pictures of the video, no stream). yt-dlp reads the cookies itself, and
+they go to YouTube alone. Chrome keeps its cookies from other programs on Windows; Firefox does not.
+
 Whose certificates yt-dlp trusts: the Windows stores', as before certifi came with deephack (deephack/net.py).
 With certifi installed yt-dlp would trust its list alone, and stop working behind an antivirus or a proxy
 that reads HTTPS with a root of its own. `QUIET` says no to that, and is said with every question to yt-dlp.
@@ -91,11 +100,20 @@ SAYS_WITHIN = 10.0                               # seconds a runtime may take to
 RUNTIME_FIRST = HOUR                             # seconds a link that needed the runtime is asked for with it first (extract())
 IN_A_ROW = 3                                     # links that needed it one after the other: every link is, for as long
 MOST_WAIT = 60.0                                 # seconds waited for a stream that is not to be read yet (wait_until_ready())
+LOGIN_FIRST = HOUR                               # seconds YouTube is asked with the browser's login first, once it has
+                                                 # taken this PC for a bot (extract())
+# Browsers whose cookies yt-dlp reads: (yt-dlp's name, the name, how Windows' ProgId for a link begins when it is the default)
+BROWSERS = (("firefox", "Firefox", "FirefoxURL"), ("edge", "Edge", "MSEdgeHTM"), ("chrome", "Chrome", "ChromeHTML"),
+            ("brave", "Brave", "BraveHTML"), ("opera", "Opera", "Opera"), ("vivaldi", "Vivaldi", "VivaldiHTM"))
+DEFAULT_BROWSER = r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice"
+NEEDS_RUNTIME = "signing in to YouTube needs deno or Node: Settings, YouTube links, Get deno"
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _needed: dict[str, float] = {}                   # links the way without a runtime failed for and the other did not: when
 _in_a_row, _runtime_until = 0, 0.0               # how many of them one after the other; until when every link goes that way
+_login_until = 0.0                               # until when YouTube is asked with the browser's login first
 
 wanted = lambda: False                           # noqa: E731  "Keep it current" is on (the app sets this)
+login = lambda: False                            # noqa: E731  "Sign in with your browser" is on (the app sets this)
 _lock = threading.RLock()
 _deno_lock = threading.Lock()                    # one fetch of deno at a time
 _loaded_from: str | None = None                  # "" for deephack's own, a folder for a fetched one; None: not loaded yet
@@ -133,18 +151,21 @@ def fetch(url: str, largest: int = LARGEST) -> bytes:
 
 
 # ---------------------------------------------------------------- what yt-dlp is told, and asked
-def asking(runtime: bool = False, **more) -> dict:
+def asking(runtime: bool = False, browser: str | None = None, **more) -> dict:
     """What every question to yt-dlp starts from, with `more` for this one.
 
     Besides QUIET: where it keeps what it fetches and works out, a folder of deephack's settings (it would
     make a `.cache/yt-dlp` in the user's own folder), and no JavaScript runtime, not a deno it finds
     either. With `runtime`: the runtimes it may use if it finds them (deephack's own deno by its place,
     one on the PC by its name; Node has to be named to yt-dlp, which looks for deno alone otherwise), and
-    that it may fetch its solver script from its own project on GitHub. See the head of this file."""
+    that it may fetch its solver script from its own project on GitHub. See the head of this file. With
+    `browser`: the cookies of that browser (yt-dlp's name for it) go with the question, its YouTube login."""
     told = {**QUIET, "js_runtimes": {}, "cachedir": str(home() / "cache")}
     if runtime:
         own = deno()
         told.update(js_runtimes={"deno": {"path": str(own[1])} if own else {}, "node": {}}, remote_components=["ejs:github"])
+    if browser is not None:
+        told["cookiesfrombrowser"] = (browser,)
     return {**told, **more}
 
 
@@ -158,6 +179,23 @@ def has_runtime() -> bool:
     return deno() is not None or any(shutil.which(program) for _, _, program, _, _ in RUNTIMES)
 
 
+def default_browser() -> tuple[str, str] | None:
+    """The PC's default browser, if yt-dlp can read its cookies: (yt-dlp's name for it, its name)."""
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, DEFAULT_BROWSER) as key:
+            program = str(winreg.QueryValueEx(key, "ProgId")[0])
+    except (ImportError, OSError):
+        return None
+    return next(((name, said) for name, said, begins in BROWSERS if program.startswith(begins)), None)
+
+
+def refused_as_bot(error: BaseException) -> bool:
+    """YouTube's "Sign in to confirm you're not a bot": it refuses this PC every video, for hours."""
+    return "not a bot" in str(error)
+
+
 def extract(link: str, process: bool = True, **more) -> dict:
     """What yt-dlp finds out about a link (its `extract_info`; nothing is downloaded), asked with `more`.
 
@@ -166,32 +204,56 @@ def extract(link: str, process: bool = True, **more) -> dict:
     advertisement in front (`wait_until_ready`). When that way fails for a YouTube link and there is a
     runtime, the link is asked for once more with it. A link that was answered so is asked for with the
     runtime first for the next hour, and every link is once `IN_A_ROW` of them needed it one after the
-    other: the way without has closed then, which is the day yt-dlp speaks of."""
-    global _in_a_row, _runtime_until
+    other: the way without has closed then, which is the day yt-dlp speaks of.
+
+    When YouTube takes this PC for a bot and "Sign in with your browser" is on (`login`), the link is
+    asked for once more with the YouTube login of the PC's default browser (yt-dlp reads its cookies),
+    and every YouTube link is asked so first for the next hour (`LOGIN_FIRST`): YouTube refuses all of
+    them without for hours. After that the way without a login is tried again. Signed in, YouTube hands
+    out its videos only through the player programs that need its JavaScript run: no runtime, no video."""
+    global _login_until
     yt_dlp, now = module(), time.monotonic()
     how = {} if process else {"process": False}
 
-    def ask(runtime: bool) -> dict:
-        with yt_dlp.YoutubeDL(asking(runtime, **more)) as ydl:
+    def ask(runtime: bool, browser: str | None = None) -> dict:
+        with yt_dlp.YoutubeDL(asking(runtime, browser, **more)) as ydl:
             return ydl.extract_info(link, download=False, **how) or {}
 
-    if now < _runtime_until or now - _needed.get(link, float("-inf")) < RUNTIME_FIRST:
-        return ask(True)
-    try:
-        info = ask(False)
-    except Exception:                                        # noqa: BLE001  (whatever a site can do wrong)
-        if not of_youtube(link) or not has_runtime():
-            raise
-    else:
-        _in_a_row = 0
+    def signed_in(browser: str) -> dict:
+        if not has_runtime():
+            raise RuntimeError(NEEDS_RUNTIME)
+        return ask(True, browser)
+
+    def unsigned() -> dict:
+        global _in_a_row, _runtime_until
+        if now < _runtime_until or now - _needed.get(link, float("-inf")) < RUNTIME_FIRST:
+            return ask(True)
+        try:
+            info = ask(False)
+        except Exception:                                    # noqa: BLE001  (whatever a site can do wrong)
+            if not of_youtube(link) or not has_runtime():
+                raise
+        else:
+            _in_a_row = 0
+            return info
+        info = ask(True)                                     # (a video that is not there fails here as well)
+        for other in [o for o, when in _needed.items() if now - when >= RUNTIME_FIRST]:
+            _needed.pop(other, None)
+        _needed[link], _in_a_row = now, _in_a_row + 1
+        if _in_a_row >= IN_A_ROW:
+            _runtime_until = now + RUNTIME_FIRST
         return info
-    info = ask(True)                                         # (a video that is not there fails here as well)
-    for other in [o for o, when in _needed.items() if now - when >= RUNTIME_FIRST]:
-        _needed.pop(other, None)
-    _needed[link], _in_a_row = now, _in_a_row + 1
-    if _in_a_row >= IN_A_ROW:
-        _runtime_until = now + RUNTIME_FIRST
-    return info
+
+    browser = default_browser() if login() and of_youtube(link) else None
+    if browser is not None and now < _login_until:
+        return signed_in(browser[0])
+    try:
+        return unsigned()
+    except Exception as error:                               # noqa: BLE001
+        if browser is None or not refused_as_bot(error):
+            raise
+    _login_until = now + LOGIN_FIRST
+    return signed_in(browser[0])
 
 
 def wait_until_ready(info: dict, sleep=None) -> float:

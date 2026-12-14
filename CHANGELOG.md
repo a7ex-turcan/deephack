@@ -11,6 +11,7 @@ Settings; a newer one is offered there when the cooler has an older one.
 ## Unreleased
 
 - **Video: a video that stops playing no longer looks like a hung screen.** When it will not open again, the cooler says why from the second try on, where the last picture used to stand. The tries come less often, every two minutes at the most. YouTube's check for bots, which can refuse a PC every video for hours, is said in plain words.
+- **YouTube links: Sign in with your browser.** When YouTube takes your PC for a bot, deephack can ask again with the YouTube login of your default browser, for an hour at a time. It is off unless you turn it on (Settings, YouTube links). It needs deno or Node, and works with Firefox; Chrome keeps its cookies from other programs.
 
 ## 0.26.0 (2026-12-10)
 

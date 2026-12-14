@@ -974,8 +974,12 @@ class Video(Mode):
             player.ask()                         # (paused: it is not asked, and closes its stream after a while)
         name = self._name(source)
         if player.state == "failed" and (frame is None or seq == self._shown):
-            hint = (". If links have stopped working: Settings, YouTube links, Update now"
-                    if player.link_failed and player.error != BOT else "")
+            if player.error == BOT:
+                hint = ". Is your browser signed in to YouTube?" if ytdlp.login() else ". Settings can sign in with your browser"
+            elif player.link_failed and player.error != ytdlp.NEEDS_RUNTIME:
+                hint = ". If links have stopped working: Settings, YouTube links, Update now"
+            else:
+                hint = ""
             self.status, self.placeholder = f"Cannot play it: {player.error}", (name, f"Cannot play it: {player.error}{hint}")
             if self.direct and player.failures >= SAID_AFTER and self._said != self.placeholder:
                 self._said = self.placeholder    # the cooler says it too, once, in place of a picture that stood still

@@ -39,6 +39,7 @@ DEFAULTS = {
     "slideshow": False,        # False: keep our image on screen. True: cooler cycles through all stored images.
     "close_to_tray": True,
     "ytdlp_current": False,    # True: look for a newer yt-dlp once a day and when a link will not open (ytdlp.py)
+    "youtube_login": False,    # True: when YouTube takes this PC for a bot, ask it with the default browser's login (ytdlp.py)
     "update_check": True,      # True: ask GitHub once a day whether there is a newer deephack (update.py). It is
                                # said, not installed: that is a button in Settings
     "light": "screen",         # the pump head's light strip: screen (edge colours) | motherboard | warning

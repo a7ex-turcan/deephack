@@ -209,6 +209,7 @@ class Engine(QThread):
         self._placeholder_shown = None
         self._preview: Mode | None = None
         ytdlp.wanted = lambda: bool(config.get("ytdlp_current"))
+        ytdlp.login = lambda: bool(config.get("youtube_login"))
         self._closing: list[Mode] = []    # modes that were replaced and have not been told yet
         self._preview_frame: Image.Image | Animation | None = None
         self._preview_shown = None        # placeholder of the preview last emitted

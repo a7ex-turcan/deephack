@@ -11,6 +11,7 @@ import pytest
 
 import deephack
 from deephack import ytdlp
+from deephack.config import DEFAULTS
 from deephack.modes import video
 
 BUILT_IN = "2026.10.26"
@@ -63,6 +64,7 @@ def own(tmp_path, monkeypatch):
     monkeypatch.setattr(ytdlp, "config_dir", lambda: tmp_path / "settings")
     monkeypatch.setattr(ytdlp, "_loaded_from", None)
     monkeypatch.setattr(ytdlp, "wanted", lambda: False)
+    monkeypatch.setattr(ytdlp, "login", lambda: False)
     yield tmp_path
     ytdlp._forget()
     sys.modules.update(before)
@@ -410,10 +412,11 @@ def test_the_runtime_this_pc_has_is_named_and_one_too_old_is_said_to_be(own, mon
 
 class YouTube:
     """Stands in for yt-dlp where a link is asked for: `closed` says for which links the way without a
-    JavaScript runtime gives nothing, `gone` which links are not there at all."""
+    JavaScript runtime gives nothing, `gone` which links are not there at all. `bot`: YouTube takes this
+    PC for a bot, and gives a video only to a question with a login, and that only with a runtime."""
 
-    def __init__(self, closed=(), gone=(), answer=None):
-        self.closed, self.gone, self.asked = closed, gone, []
+    def __init__(self, closed=(), gone=(), answer=None, bot=False):
+        self.closed, self.gone, self.asked, self.bot = closed, gone, [], bot
         self.answer = answer or {"url": "https://stream/picture", "title": "A film", "vcodec": "avc1"}
         outer = self
 
@@ -430,6 +433,12 @@ class YouTube:
             def extract_info(self, link, download, **how):
                 runtime = bool(self.options["js_runtimes"])
                 outer.asked.append((link, runtime, self.options, how))
+                signed = "cookiesfrombrowser" in self.options
+                if outer.bot and not signed and ytdlp.of_youtube(link):
+                    raise RuntimeError(f"ERROR: [youtube] {link[-3:]}: Sign in to confirm you’re not a bot. This helps "
+                                       "protect our community. Use --cookies-from-browser or --cookies for the authentication.")
+                if signed and not runtime:
+                    raise RuntimeError(f"ERROR: [youtube] {link[-3:]}: Requested format is not available")
                 if link in outer.gone or (not runtime and (outer.closed is True or link in outer.closed)):
                     raise RuntimeError(f"ERROR: [youtube] {link[-3:]}: Requested format is not available")
                 return dict(outer.answer)
@@ -508,6 +517,79 @@ def test_once_the_way_without_a_runtime_has_closed_every_link_is_asked_for_with_
     now[0] += ytdlp.RUNTIME_FIRST + 1
     ytdlp.extract("https://www.youtube.com/watch?v=hhh")                 # ... for an hour: then it is tried again
     assert yt.ways() == [("hhh", False), ("hhh", True)]
+
+
+def test_when_youtube_takes_this_pc_for_a_bot_it_is_asked_with_the_browsers_login_if_that_is_wanted(own, monkeypatch):
+    now = [5000.0]
+    monkeypatch.setattr(ytdlp.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(ytdlp, "_login_until", 0.0)
+    monkeypatch.setattr(ytdlp, "has_runtime", lambda: True)
+    monkeypatch.setattr(ytdlp, "default_browser", lambda: ("firefox", "Firefox"))
+    yt = YouTube(bot=True)
+    monkeypatch.setattr(ytdlp, "module", lambda: yt)
+
+    def questions() -> list[tuple]:
+        """(the last letters of the link, with the runtime, the browser whose login was used) of every question so far."""
+        said = [(link[-3:], runtime, options.get("cookiesfrombrowser")) for link, runtime, options, _ in yt.asked]
+        del yt.asked[:]
+        return said
+
+    # switched off, as it is unless somebody turns it on: refused, and no browser's cookies are read
+    assert DEFAULTS["youtube_login"] is False and ytdlp.login() is False
+    assert "cookiesfrombrowser" not in ytdlp.asking(True)               # (a question with a login is one of asking()'s,
+    signed = ytdlp.asking(True, "firefox")                               # with what every question says)
+    assert signed["cookiesfrombrowser"] == ("firefox",) and signed["compat_opts"] == ["no-certifi"]
+    with pytest.raises(RuntimeError) as refused:
+        ytdlp.extract(A)
+    assert ytdlp.refused_as_bot(refused.value) and video.brief(refused.value) == video.BOT
+    assert questions() == [("aaa", False, None), ("aaa", True, None)]
+    # on: once more with the login of the PC's default browser, and that way first for an hour
+    monkeypatch.setattr(ytdlp, "login", lambda: True)
+    assert ytdlp.extract(A)["title"] == "A film"
+    assert questions() == [("aaa", False, None), ("aaa", True, None), ("aaa", True, ("firefox",))]
+    assert ytdlp.extract(B) and questions() == [("bbb", True, ("firefox",))]
+    assert ytdlp.extract("https://vimeo.com/123")                        # another site never gets a login
+    assert questions() == [("123", False, None)]
+    now[0] += ytdlp.LOGIN_FIRST + 1
+    yt.bot = False                                                        # YouTube has let this PC go:
+    assert ytdlp.extract(B) and questions() == [("bbb", False, None)]     # after the hour, without a login again
+    yt.bot = True
+    monkeypatch.setattr(ytdlp, "has_runtime", lambda: False)             # signed in, YouTube's videos need the runtime
+    with pytest.raises(RuntimeError, match="needs deno or Node"):
+        ytdlp.extract(C)
+    assert questions() == [("ccc", False, None)]
+    with pytest.raises(RuntimeError, match="needs deno or Node"):
+        ytdlp.extract(D)                                                  # (and YouTube is not asked in vain meanwhile)
+    assert questions() == []
+    monkeypatch.setattr(ytdlp, "default_browser", lambda: None)          # no default browser yt-dlp can read
+    now[0] += ytdlp.LOGIN_FIRST + 1
+    with pytest.raises(RuntimeError, match="not a bot"):
+        ytdlp.extract(E)
+
+
+def test_the_default_browser_is_the_one_windows_opens_links_with(monkeypatch):
+    progid = ["FirefoxURL-308046B0AF4A39CB"]
+
+    class Key:
+        def __enter__(self):
+            if progid[0] is None:
+                raise OSError("no such key")
+            return self
+
+        def __exit__(self, *a):
+            pass
+
+    fake = type(sys)("winreg")
+    fake.HKEY_CURRENT_USER = "HKCU"
+    fake.OpenKey = lambda root, path: Key() if root == "HKCU" and path == ytdlp.DEFAULT_BROWSER else None
+    fake.QueryValueEx = lambda key, name: (progid[0], 1) if name == "ProgId" else None
+    monkeypatch.setitem(sys.modules, "winreg", fake)
+    found = {}
+    for progid[0] in ("FirefoxURL-308046B0AF4A39CB", "MSEdgeHTM", "ChromeHTML", "BraveHTML", "Opera GXStable", "IE.HTTPS", None):
+        found[progid[0]] = ytdlp.default_browser()
+    assert found == {"FirefoxURL-308046B0AF4A39CB": ("firefox", "Firefox"), "MSEdgeHTM": ("edge", "Edge"),
+                     "ChromeHTML": ("chrome", "Chrome"), "BraveHTML": ("brave", "Brave"), "Opera GXStable": ("opera", "Opera"),
+                     "IE.HTTPS": None, None: None}
 
 
 def test_a_stream_is_not_opened_before_youtube_lets_it_be_read(own, monkeypatch):
