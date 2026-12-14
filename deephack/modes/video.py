@@ -17,6 +17,11 @@ How it works:
   screen, deephack is paused): the stream is closed, and opened again where it was when frames are wanted.
 - At its end the video starts again. A stream that breaks off, or an address that has expired (YouTube's
   last some hours), is opened afresh at the same place.
+- **One that will not open is tried again**, five seconds later, then ten, twenty and so on, every two
+  minutes at the most (`RETRY_MOST`): YouTube's check for bots, once it has this PC down as one, refuses
+  every video for hours, and asking it every few seconds does not help that. From the second failure in
+  a row the cooler shows why, as the window does, in place of the video's last picture, which would
+  stand there as if the app had hung.
 
 - **Sound** is off unless switched on. It comes from the PC's speakers (sound.py), and the picture goes
   by it: the frame on screen is the one that belongs to what is being heard, chosen a tenth of a second
@@ -63,7 +68,7 @@ from PIL import Image
 
 from .. import filters, ytdlp
 from ..config import config_dir
-from ..render import H, W
+from ..render import H, W, message
 from ..sound import FRAME, RATE, Speaker
 from .base import Mode, Setting
 
@@ -98,6 +103,10 @@ BEHIND = 0.3                # a frame this late means the reading cannot keep up
 RETRY = 5.0                 # seconds before a video that would not open is tried again
 ADDRESS_GOOD = 1200.0       # seconds a link's address is used again without asking the site (Kept)
 RETRY_NEXT = 1.0            # ... and before the next one is tried, where there is a next one (`on_error`)
+RETRY_MOST = 120.0          # ... twice as long after every failure in a row, up to this: a site that refuses this PC
+                            # (YouTube's "not a bot" check) is not asked every few seconds for hours
+SAID_AFTER = 2              # failures in a row after which the cooler says so, in place of the last picture standing
+BOT = "YouTube takes this PC for a bot and wants it to sign in"
 # Where a video was, kept for the next time it is played (Places)
 PLACES_NAME = "video-places.json"
 PLACE_EVERY = 20.0          # seconds between two notes of where the video is, while it plays: what a crash can lose
@@ -488,6 +497,8 @@ class Bars:
 def brief(error: Exception) -> str:
     """An error as one short line for the window."""
     text = str(error).strip() or type(error).__name__
+    if "not a bot" in text:                      # "Sign in to confirm you're not a bot. This helps protect ..."
+        return BOT
     for start in ("ERROR: ", "[youtube] "):
         text = text.removeprefix(start)
     return text.splitlines()[0][:140]
@@ -497,7 +508,8 @@ class Player:
     """Reads a video in a thread of its own and keeps the frame that belongs on screen now.
 
     `ask()` whenever a frame is wanted (it starts the reading, and keeps it going); `latest()` is the
-    newest frame and its number. `state`: "idle", "opening", "playing" or "failed" (then `error` says why).
+    newest frame and its number. `state`: "idle", "opening", "playing" or "failed" (then `error` says why,
+    and `failures` how many times in a row: it is tried again after RETRY, twice as long after each one).
 
     By itself it plays one video over and over. For a list of them: `resolve` is asked where the video
     is every time one is opened, so it can name another; `on_end` is called at a video's end and
@@ -524,7 +536,8 @@ class Player:
         self.rate = 0.0                          # pictures a second the video has; 0 while that is not known
         self.state, self.error = "idle", ""
         self.link_failed = False                 # the error is the site's, not the stream's: see LinkError
-        self.opened = 0                          # times the video was opened: 1, and one more for every new start
+        self.failures = 0                        # openings in a row that failed, since the last frame shown
+        self.opened = 0                         # times the video was opened: 1, and one more for every new start
         self._frame, self._seq = None, 0
         self._asked = float("-inf")
         self._resume = 0.0                       # seconds into the video to go on from
@@ -627,7 +640,8 @@ class Player:
                     if forget is not None:                   # an address that was kept may be what is wrong (Kept)
                         forget()
                     self.state, self.error, self.link_failed = "failed", brief(e), isinstance(e, LinkError)
-                    until = self._clock() + wait
+                    self.failures += 1
+                    until = self._clock() + min(RETRY_MOST, wait * 2 ** (self.failures - 1))
                     while self._wanted() and not self._skipped and self._clock() < until:
                         time.sleep(0.05)
         finally:
@@ -715,7 +729,7 @@ class Player:
             nonlocal shown
             self._frame, self._seq, shown = frame, self._seq + 1, True
             self.position = self._resume = frame.time
-            self.state, self.error = "playing", ""
+            self.state, self.error, self.failures = "playing", "", 0
 
         def present(final: bool) -> bool:
             """Show the frames that are due. True: read on; False: this video is over for us."""
@@ -859,6 +873,7 @@ class Video(Mode):
         self._noted = (0.0, 0.0)                 # when the video's place was last written down, and what it was
         self._shown = 0                          # number of the frame handed over last
         self._still = False                      # the one picture for a cooler that cannot be drawn on has been made
+        self._said: tuple[str, str] | None = None    # why it would not play, as the cooler was last shown it
         self._muted = False                      # by the Mute button or key: until it is pressed again
         self._paused = False                     # by the Pause button or key: until it is pressed again
         self._peek: tuple[int, float] | None = None      # sent to another place while paused: the frame that was up
@@ -959,8 +974,12 @@ class Video(Mode):
             player.ask()                         # (paused: it is not asked, and closes its stream after a while)
         name = self._name(source)
         if player.state == "failed" and (frame is None or seq == self._shown):
-            hint = ". If links have stopped working: Settings, YouTube links, Update now" if player.link_failed else ""
+            hint = (". If links have stopped working: Settings, YouTube links, Update now"
+                    if player.link_failed and player.error != BOT else "")
             self.status, self.placeholder = f"Cannot play it: {player.error}", (name, f"Cannot play it: {player.error}{hint}")
+            if self.direct and player.failures >= SAID_AFTER and self._said != self.placeholder:
+                self._said = self.placeholder    # the cooler says it too, once, in place of a picture that stood still
+                return message(*self.placeholder)
             return None
         if frame is None:
             self.status, self.placeholder = f"Opening {name}…", (name, "Opening…")
@@ -975,7 +994,7 @@ class Video(Mode):
         self.status = f"{name} · {clock_text(player.position)}{length}{' · paused' if self._paused else ''}{self._sound_note()}"
         if seq == self._shown:
             return None
-        self._shown = seq
+        self._shown, self._said = seq, None
         self.quality = quality_for(self.quality, self.sent_bytes, player.rate, self.fast, self.turn)
         return await asyncio.to_thread(self._picture, frame)
 

@@ -15,6 +15,7 @@ from deephack import device, engine
 from deephack.config import Config
 from deephack.modes import BY_ID, video
 from deephack.modes.video import Player, Video
+from deephack.render import message
 
 av = pytest.importorskip("av")
 FPS, SECONDS, SIZE = 20, 2, (320, 180)
@@ -216,6 +217,57 @@ def test_a_video_that_will_not_open_is_tried_again(clip, monkeypatch):
     play(player, 0.8)
     assert player.state == "playing" and player.title == "From the net" and not player.error
     player.stop()
+
+
+def test_a_video_youtube_stops_giving_is_asked_for_less_often_and_the_cooler_says_why(clip, monkeypatch):
+    """As on 14 Dec 2026: a video played for days, YouTube's check for bots then refused this PC every
+    video, and the cooler kept the last picture for two hours while YouTube was asked every seven seconds."""
+    monkeypatch.setattr(video, "ADDRESS_GOOD", 0.0)           # every opening asks the site
+    monkeypatch.setattr(video, "RETRY", 0.1)
+    monkeypatch.setattr(video, "RETRY_MOST", 0.4)
+    refusing, asked = [False], []
+
+    def resolve(source, lines=720, sound=False):
+        asked.append(time.monotonic())
+        if refusing[0]:                                        # as the real one has yt-dlp's error
+            raise video.LinkError(video.brief(RuntimeError(
+                "ERROR: [youtube] abc: Sign in to confirm you’re not a bot. This helps protect our community. "
+                "Use --cookies-from-browser or --cookies for the authentication. See  https://")))
+        return str(clip), {}, "From the net", None
+
+    monkeypatch.setattr(video, "resolve", resolve)
+    said = message("From the net", f"Cannot play it: {video.BOT}").tobytes()
+
+    async def watch():
+        mode = drawn("https://www.youtube.com/watch?v=abc")
+        seen, start, refused, placeholders = [], time.monotonic(), None, []
+        while time.monotonic() - start < 3.0:
+            now = time.monotonic()
+            if refused is None and now - start > 0.5:          # it has played for half a second: YouTube refuses now,
+                refusing[0], refused = True, now
+                mode._player.seek(0.2)                         # and the next opening asks it
+            elif refused is not None and refusing[0] and now - refused > 1.6:
+                refusing[0] = False                            # ... and lets this PC go again
+            img = await mode.frame()
+            if img is not None:
+                seen.append(("said" if img.tobytes() == said else "video", mode._player.failures))
+                placeholders.append(mode.placeholder)
+            await asyncio.sleep(mode.tick)
+        await mode.close()
+        return seen, refused, placeholders
+
+    seen, refused, placeholders = run(watch())
+    kinds = [kind for kind, _ in seen]
+    assert kinds.count("said") == 1                            # once, not at every try
+    at = kinds.index("said")
+    assert kinds[:at] and set(kinds[:at]) == {"video"} and kinds[at + 1:] and set(kinds[at + 1:]) == {"video"}
+    assert seen[at][1] >= video.SAID_AFTER                      # not for one failure alone
+    assert placeholders[at] == ("From the net", f"Cannot play it: {video.BOT}")    # (and no "Update now": no help here)
+    tries = [t for t in asked if t >= refused]
+    gaps = [b - a for a, b in zip(tries, tries[1:])]
+    assert len(gaps) >= 3 and gaps[0] < 0.25 and 0.15 < gaps[1] < 0.4
+    assert all(0.35 < gap < 0.7 for gap in gaps[2:])           # twice as long each time, up to RETRY_MOST
+    assert video.brief(RuntimeError("ERROR: [youtube] abc: Video unavailable")) == "abc: Video unavailable"
 
 
 def test_a_links_address_is_not_asked_for_at_every_opening(clip, monkeypatch):
