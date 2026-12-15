@@ -50,6 +50,25 @@ def no_kept_lyrics(monkeypatch, tmp_path_factory):
     monkeypatch.setattr(now_playing, "config_dir", lambda: empty)
 
 
+class NoSound:
+    """audio.Listener as it is on a PC with no sound output: it hears nothing."""
+    available = False
+    taps: list = []
+
+    def levels(self):
+        return 0.0, 0.0
+
+    def ask(self):
+        pass
+
+
+@pytest.fixture(autouse=True)
+def no_listening(monkeypatch):
+    """Now Playing listens to what the PC plays, for its lights on the beat. Not in tests: what this PC
+    plays is not theirs, and a CI machine has no sound output. A test that wants it gives the mode its own."""
+    monkeypatch.setattr(now_playing, "LISTENER", NoSound())
+
+
 @pytest.fixture(autouse=True)
 def no_real_updates(monkeypatch, tmp_path_factory):
     """deephack asks GitHub for a newer version of itself and keeps what it found in the user's settings

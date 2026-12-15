@@ -28,6 +28,14 @@ without lyrics. They are asked of LRCLIB once per track (lyrics.py). Where in th
 comes from the same clock as the music video's (`_music_time`); frame() is called again when the next
 line is due (a moment after: LINE_LATE), and a new line fades in over the last one (LINE_FADE). With
 the music video where the cover is they are under it; over the whole screen, the video stands alone.
+
+**The lights on the beat** (a setting, on unless switched off; drawn pictures, firmware patch 16). While
+music plays the mode says what the pump head's 14 lights show (`lights`, as the Visualizer does): the
+colours the engine would pick from the picture, each as bright as it goes (glow_colours), dimmed to
+PULSE_LOW between beats and full on one. The beat is the bass of what the PC plays (audio.LISTENER)
+over what it usually is (Beat). frame() is called every PULSE_TICK then, to say it as it comes; the
+picture is only drawn anew when it changes, and the player is asked no more often than for the video.
+Paused, or with nothing to listen to, `lights` is None and the engine picks them as ever.
 """
 from __future__ import annotations
 
@@ -41,7 +49,8 @@ from functools import lru_cache
 
 from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
-from .. import lyrics, musicvideo, render, songplace
+from .. import light, lyrics, musicvideo, render, songplace
+from ..audio import LISTENER
 from ..config import config_dir
 from ..render import H, W
 from . import video
@@ -62,6 +71,15 @@ LINE_FADE = 0.2        # seconds a line of the lyrics takes to fade in over the 
 LINE_LATE = 0.01       # frame() is wanted this long after the next line is due: not a hair before it, which would
                        # leave the line for the call after
 USUAL_TICK = 0.5       # how often frame() is called when the mode does not say (engine.TICK)
+# The lights on the beat
+PULSE_TICK = 0.04      # how often frame() is wanted while the lights follow the beat: they are said that often
+PULSE_LOW = 0.3        # how bright they are between beats, of what they are on one
+PULSE_FADE = 0.05      # seconds in which they cover two thirds of the way to a new brightness: as quick as a beat
+USUAL_HALF = 1.5       # seconds in which what the bass usually is (Beat) forgets half of what it was
+PULSE_HALF = 0.15      # seconds in which the lights fall half of the way back after a beat: the bass's envelope
+                       # does it in one step of that (0.1 s from full to low on the cooler): a flash, not a pulse
+STILL_QUALITY = 92     # a still picture's JPEG quality (engine.STILL_QUALITIES[0]): a mode called this often would
+                       # otherwise have its pictures taken for a video's, and made smaller
 
 
 @dataclass(frozen=True)
@@ -256,6 +274,38 @@ def render_track(track: Track, layout: str = "full", progress: tuple[float, floa
     return canvas
 
 
+class Beat:
+    """How far the bass is over what it usually is (its average of the last few seconds): 0 between beats,
+    1 at the top of one. audio.Bands' envelope is relative to its own recent maximum, and between the beats
+    of a song with a steady bass it stays at about half of that (0.45 to 0.5, with beats to 0.8 and 1.0, in
+    one measured on 15 Dec 2026): the lights would hardly move on it as it is."""
+
+    def __init__(self):
+        self.usual: float | None = None
+        self.level = 0.0
+        self._at = 0.0
+
+    def feed(self, bass: float, now: float) -> float:
+        """The beat now: up at once with the bass, back down by PULSE_HALF."""
+        if self.usual is None:
+            self.usual, self._at = bass, now
+        seconds, self._at = min(1.0, max(0.0, now - self._at)), now
+        self.usual += (bass - self.usual) * (1 - 0.5 ** (seconds / USUAL_HALF))
+        over = max(0.0, min(1.0, (bass - self.usual) / max(0.2, 1.0 - self.usual)))
+        self.level = max(over, self.level * 0.5 ** (seconds / PULSE_HALF))
+        return self.level
+
+
+def glow_colours(picture: Image.Image) -> list[tuple[int, int, int]]:
+    """The 14 lights' colours for a picture (light.colours, as the engine picks them), each as bright as it
+    goes: the beat says how bright. A light whose part of the picture is black takes the others' colour;
+    with all of them black, white."""
+    picked = light.colours(picture)
+    lit = [colour for colour in picked if max(colour) > 0]
+    mean = tuple(sum(colour[i] for colour in lit) / len(lit) for i in range(3)) if lit else (255, 255, 255)
+    return [tuple(round(255 * c / max(colour)) for c in colour) for colour in (c if max(c) > 0 else mean for c in picked)]
+
+
 class Playback:
     """Whether the system's current media session is playing, and what: for modes that need no more."""
 
@@ -321,6 +371,12 @@ class NowPlaying(Mode):
                      "length go to it once per track. Only lyrics with times to their lines are taken. With the "
                      "first layout, for a player that says how far into the track it is; needs the direct drawing "
                      "firmware."),
+        Setting("lights", "Lights", "choice", "beat", (("beat", "Pulse to the beat"), ("off", "As set for the cooler")),
+                hint="While music plays the pump head's lights take the picture's colours and pulse with its bass: "
+                     "deephack listens to what the PC plays (its sound output, not a microphone; nothing is kept or "
+                     "sent), as the Visualizer does. With the cooler's light set to pick up the screen's edges "
+                     "(Settings, Cooler) and the direct drawing firmware 16 or newer. “As set for the cooler”: the "
+                     "lights without the beat."),
         Setting("video", "Music video", "choice", "off",
                 (("off", "Off"), ("cover", "Where the cover is"), ("screen", "Over the whole screen")),
                 hint="The track's own music video from YouTube, without its sound, in step with the music. Only a "
@@ -370,6 +426,10 @@ class NowPlaying(Mode):
         self._lines: list[tuple[float, str]] | None = None     # its lyrics, (seconds, line): None not known yet, [] none
         self._lyrics_finding: asyncio.Future | None = None # the question for them, while it is asked
         self._sung: tuple | None = None                    # what the last picture had where the title is: a line, or None
+        # the lights on the beat:
+        self._listener = LISTENER
+        self._beat = Beat()
+        self._glow: tuple | None = None                    # (the picture, the lights' colours for it at their brightest)
 
     async def _track(self) -> Track | None:
         if self._manager is None:
@@ -558,6 +618,26 @@ class NowPlaying(Mode):
         after = lines[index + 1][1] if index + 1 < len(lines) else ""
         return (index, lines[index][1], after), until
 
+    # ------------------------------------------------------------ the lights on the beat
+    def _pulse(self, track: Track) -> None:
+        """While music plays (the setting on, drawn pictures): the lights in the picture's colours
+        (glow_colours), as bright as the beat (Beat), and frame() wanted often enough to follow it. Else
+        `lights` is None, and the engine picks them from the picture as ever."""
+        if self.values.get("lights") != "beat" or not track.playing or self._last is None:
+            self.lights = self.quality = None
+            return
+        bass, _ = self._listener.levels()
+        if not self._listener.available:                   # no sound output to listen to
+            self.lights = self.quality = None
+            return
+        if self._glow is None or self._glow[0] is not self._last:
+            self._glow = (self._last, glow_colours(self._last))
+        power = PULSE_LOW + (1.0 - PULSE_LOW) * self._beat.feed(bass, time.monotonic())
+        self.lights = [tuple(round(c * power) for c in colour) for colour in self._glow[1]]
+        self.lights_fade = PULSE_FADE
+        self.tick = min(self.tick or USUAL_TICK, PULSE_TICK)
+        self.quality = None if self._clip is not None else STILL_QUALITY      # (a video's frames: the engine's choice)
+
     def _base_for(self, track: Track, layout: str, key, compact: bool, words: bool) -> Image.Image:
         """The picture without its bar (render_base), made once for a track: with its title and artist, and
         without them for the lyrics."""
@@ -575,7 +655,8 @@ class NowPlaying(Mode):
     async def frame(self):
         now = time.monotonic()
         lyrics_on = self.direct and self.values.get("lyrics") == "on" and bool(self._lines)
-        if (self._clip is not None or lyrics_on) and self._polled[1] is not None and now - self._polled[0] < POLL:
+        often = self._clip is not None or lyrics_on or self.lights is not None
+        if often and self._polled[1] is not None and now - self._polled[0] < POLL:
             at = self._music_time()                        # no need to ask Windows again yet
             track = replace(self._polled[1], position=self._polled[1].position if at is None else at)
         else:
@@ -587,6 +668,7 @@ class NowPlaying(Mode):
             self.active = False
             self._drop_clip()
             self._clip_key = None
+            self.lights = self.quality = None
             if self._shown is None:
                 self.status = "Nothing is playing"
             return None
@@ -594,7 +676,9 @@ class NowPlaying(Mode):
         layout = self.values["layout"]
         key = (track.art_hash,) if layout == "art" and track.art else (track.title, track.artist, track.art_hash)
         if self.direct:
-            return self._drawn_frame(track, layout, key)
+            picture = self._drawn_frame(track, layout, key)
+            self._pulse(track)
+            return picture
         if key == self._shown:
             return None
         if key != self._pending:

@@ -163,7 +163,9 @@ class Bands:
         self.levels = (0.0, 0.0)
 
     def feed(self, samples: list[float], rate: int, seconds: float) -> tuple[float, float]:
-        """`seconds` is the time since the last call (the envelopes also fall while nothing plays)."""
+        """`seconds` is the time since the last call (the envelopes also fall while nothing plays). A clock
+        that went back, or far on, counts as none or as one second: either would make the powers overflow."""
+        seconds = min(1.0, max(0.0, seconds))
         fall = 0.5 ** (seconds / FALL_SECONDS)
         forget = 0.5 ** (seconds / RANGE_SECONDS)
         energy = [0.0, 0.0]

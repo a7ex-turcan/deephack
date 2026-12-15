@@ -11,6 +11,7 @@ Settings; a newer one is offered there when the cooler has an older one.
 ## Unreleased
 
 - **Now Playing: lyrics.** The line being sung can stand where the title and artist are, with the next one under it, each fading in as it is sung; the title comes back between verses and for tracks without lyrics. They come from LRCLIB, a free collection of lyrics, once per track. It is off unless you turn it on (Now Playing, Lyrics), and needs the direct drawing firmware.
+- **Now Playing: the lights pulse to the beat.** While music plays, the pump head's lights take the picture's colours and pulse with the bass of what the PC plays. It is on unless you switch it off (Now Playing, Lights), and needs the cooler's light set to pick up the screen's edges and the direct drawing firmware 16 or newer.
 
 ## 0.27.0 (2026-12-14)
 

@@ -160,3 +160,102 @@ def test_auto_passes_the_flag_on_and_runs_as_fast_as_the_mode_on_screen():
     assert _frame(auto) is not None and player.direct and auto.tick is None
     player.now = Track("Two", "Artist", "", BLUE, 0.0, 180.0)
     assert _frame(auto) is not None and auto.tick == np_.FADE_TICK
+
+
+# ------------------------------------------------------------------ the lights on the beat
+class Ears:
+    """Stands in for audio.Listener: hears the bass it is told."""
+
+    def __init__(self, available=True):
+        self.bass, self.available, self.asked = 0.5, available, 0
+
+    def levels(self):
+        self.asked += 1
+        return self.bass, 0.3
+
+
+def test_the_lights_pulse_unless_switched_off():
+    setting = {s.key: s for s in NowPlaying.settings}["lights"]
+    assert setting.default == "beat" and [value for value, _ in setting.choices] == ["beat", "off"]
+    assert NowPlaying().values["lights"] == "beat"
+    from deephack import engine
+    assert np_.STILL_QUALITY == engine.STILL_QUALITIES[0]
+    assert np_.PULSE_TICK <= engine.FAST_TICK                                   # (why the quality is said)
+
+
+def test_the_beat_is_the_bass_over_what_it_usually_is():
+    """A steady bass at 0.47 with a beat to 1.0 every 0.9 s, falling back as audio.Bands' envelope does
+    (as measured on a song): near 1 on the beats, falling back by half in PULSE_HALF, and next to
+    nothing before the next."""
+    beat, said = np_.Beat(), []
+    for i in range(300):                                                      # 9 s, every 30 ms
+        bass = max(0.47, 0.5 ** ((i % 30) * 0.03 / 0.12))
+        said.append((i, beat.feed(bass, 100.0 + i * 0.03)))
+    on = [v for i, v in said if i > 150 and i % 30 == 0]
+    after = [v for i, v in said if i > 150 and i % 30 == 5]                   # 0.15 s after one
+    between = [v for i, v in said if i > 150 and i % 30 > 22]
+    assert min(on) > 0.8 and 0.35 < min(after) <= max(after) < 0.6 and max(between) < 0.05
+    quiet = np_.Beat()
+    assert {quiet.feed(0.0, 100.0 + i * 0.03) for i in range(60)} == {0.0}     # nothing plays: nothing over it
+    assert 0.0 <= beat.feed(0.9, 50.0) <= 1.0                                 # a clock that went back
+
+
+def test_the_lights_take_the_pictures_colours_at_their_brightest():
+    picture = Image.new("RGB", (480, 640), (0, 0, 0))
+    picture.paste((90, 10, 10), (0, 0, 240, 640))                             # dark red on the left, black on the right
+    glow = np_.glow_colours(picture)
+    assert len(glow) == 14 and all(colour[0] == 255 and colour[1] < 60 and colour[2] < 60 for colour in glow)
+    assert np_.glow_colours(Image.new("RGB", (480, 640))) == [(255, 255, 255)] * 14       # all black: white
+
+
+def test_while_music_plays_the_lights_follow_the_beat(monkeypatch):
+    clock_ = [1000.0]
+    monkeypatch.setattr(np_, "time", SimpleNamespace(monotonic=lambda: clock_[0]))
+    m = Player()
+    m.direct, ears = True, Ears()
+    m._listener = ears
+    asked = []
+    told = m._track
+
+    async def track():
+        asked.append(clock_[0])
+        return await told()
+
+    m._track = track
+    m.now = Track("One", "Artist", "", RED, 10.0, 200.0)
+    picture = _frame(m)
+    full = np_.glow_colours(picture)
+    assert m.lights == [tuple(round(c * np_.PULSE_LOW) for c in colour) for colour in full]    # what it usually is: low
+    assert m.tick == np_.PULSE_TICK and m.lights_fade == np_.PULSE_FADE and m.quality == np_.STILL_QUALITY
+    ears.bass, low = 1.0, m.lights
+    clock_[0] += np_.PULSE_TICK
+    assert _frame(m) is None                                                  # the picture is as it was ...
+    assert sum(map(sum, m.lights)) > 2.5 * sum(map(sum, low))                 # ... the lights are not: a beat
+    for _ in range(24):                                                       # a second of it
+        clock_[0] += np_.PULSE_TICK
+        _frame(m)
+    assert len(asked) <= 1 + 1.0 / np_.POLL + 1                               # Windows asked twice a second, not 25 times
+    m.now = Track("One", "Artist", "", RED, 11.0, 200.0, playing=False)
+    clock_[0] += np_.POLL
+    _frame(m)
+    assert m.lights is None and m.tick is None and m.quality is None          # paused: the lights as ever
+
+
+def test_no_beat_when_switched_off_on_stored_pictures_or_with_nothing_to_hear():
+    for values, direct, ears in (({"lights": "off"}, True, Ears()), ({}, False, Ears()), ({}, True, Ears(available=False))):
+        m = Player(values)
+        m.direct, m._listener = direct, ears
+        m.now = Track("One", "Artist", "", RED, 10.0, 200.0)
+        _frame(m)
+        assert m.lights is None and m.quality is None and m.tick != np_.PULSE_TICK
+        assert ears.asked == (1 if not ears.available else 0)                 # (off: nobody listens)
+
+
+def test_auto_passes_the_lights_on():
+    auto = Auto({"order": "now_playing", "fallback": "countdown"}, lambda mode_id: {})
+    player = auto.children["now_playing"] = Player()
+    player._listener = Ears()
+    auto.direct = True
+    player.now = Track("One", "Artist", "", RED, 10.0, 200.0)
+    _frame(auto)
+    assert player.lights is not None and auto.lights == player.lights and auto.tick == np_.PULSE_TICK
