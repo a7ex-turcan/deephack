@@ -4,7 +4,7 @@ import time
 import pytest
 
 from deephack import device, filters, update, ytdlp
-from deephack.modes import claude_usage, video
+from deephack.modes import claude_usage, now_playing, video
 
 from cooler import CoolerModel   # tests/ is on sys.path (pytest rootdir-relative imports)
 
@@ -40,6 +40,14 @@ def no_kept_places(monkeypatch, tmp_path_factory):
     next time (#55). Not in tests: each has a folder of its own for that, empty at first."""
     empty = tmp_path_factory.mktemp("no-places")
     monkeypatch.setattr(video, "config_dir", lambda: empty)
+
+
+@pytest.fixture(autouse=True)
+def no_kept_lyrics(monkeypatch, tmp_path_factory):
+    """Now Playing keeps the lyrics it found, and the music videos, in the user's settings folder. Not in
+    tests: a folder of their own, empty at first."""
+    empty = tmp_path_factory.mktemp("no-lyrics")
+    monkeypatch.setattr(now_playing, "config_dir", lambda: empty)
 
 
 @pytest.fixture(autouse=True)

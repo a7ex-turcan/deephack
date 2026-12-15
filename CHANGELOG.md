@@ -8,6 +8,10 @@ the release is cut.
 "Patch" is the direct drawing patch for the cooler's firmware. The app carries it and installs it from
 Settings; a newer one is offered there when the cooler has an older one.
 
+## Unreleased
+
+- **Now Playing: lyrics.** The line being sung can stand where the title and artist are, with the next one under it, each fading in as it is sung; the title comes back between verses and for tracks without lyrics. They come from LRCLIB, a free collection of lyrics, once per track. It is off unless you turn it on (Now Playing, Lyrics), and needs the direct drawing firmware.
+
 ## 0.27.0 (2026-12-14)
 
 - **Video: a video that stops playing no longer looks like a hung screen.** When it will not open again, the cooler says why from the second try on, where the last picture used to stand. The tries come less often, every two minutes at the most. YouTube's check for bots, which can refuse a PC every video for hours, is said in plain words.

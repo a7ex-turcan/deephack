@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import av
 import pytest
-from PIL import Image
+from PIL import Image, ImageChops
 
 from deephack import musicvideo
 from deephack.modes import now_playing, video
@@ -345,6 +345,27 @@ def test_over_the_whole_screen_it_is_the_video_and_nothing_else(tmp_path, monkey
     mode, world = make(tmp_path, monkeypatch, {"video": "screen"})
     pictures = asyncio.run(steps(mode, world, 8))
     assert pictures[-1].getpixel((5, 5)) == pictures[-1].getpixel((470, 630)) != (0, 0, 0)       # the frame, edge to edge
+
+
+@pytest.mark.parametrize("how", ["cover", "screen"])
+def test_the_lyrics_are_under_a_video_where_the_cover_is_and_not_over_the_whole_screen(tmp_path, monkeypatch, how):
+    mode, world = make(tmp_path, monkeypatch, {"video": how, "lyrics": "on"})
+    mode._find_lyrics = lambda artist, title, album, seconds: "[00:29.00]A line over the video\n[00:34.00]And the next"
+    pictures = asyncio.run(steps(mode, world, 8))
+    assert "· lyrics" in mode.status and mode.status.endswith("· music video")
+    if how == "screen":
+        assert mode._sung is None and pictures[-1].getpixel((5, 5)) == pictures[-1].getpixel((470, 630))
+        return
+    assert mode._sung[1:] == ("A line over the video", "And the next")
+    plain, _ = make(tmp_path, monkeypatch, {"video": how})                    # the same without the lyrics
+    plain._track, plain._find = mode._track, mode._find
+    world.clock -= 8 * 0.05
+    without = asyncio.run(steps(plain, world, 8))
+    box = now_playing.cover_box("full", True)
+    middle = (box[0] + box[2] // 2, box[1] + box[2] // 2)
+    assert pictures[-1].getpixel(middle) == without[-1].getpixel(middle)                  # the video is as it was ...
+    below = (0, box[1] + box[2] + 10, 480, 585)
+    assert ImageChops.difference(pictures[-1].crop(below), without[-1].crop(below)).getbbox()   # ... the words are not
 
 
 @pytest.mark.parametrize("how, where", [("screen", (240, 20)), ("cover", None)])

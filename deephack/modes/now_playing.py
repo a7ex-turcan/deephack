@@ -20,6 +20,14 @@ what the PC plays is compared with the video's own sound, and the video is put t
 music's clock (`_lead`). A video of the track's length plays at once and is set right by it, half a
 second or two; a longer one (a scene before the song) is not shown until its place is known, which
 takes some sixteen to eighteen seconds, and a video whose song is another recording is never shown.
+
+**The lyrics** (a setting, off unless switched on; drawn pictures with the bar only). The line that is
+sung stands where the title and the artist are, with the next one under it, smaller and dim; the title
+and the artist come back in the pauses of the singing (lyrics.sung says where those are) and for a track
+without lyrics. They are asked of LRCLIB once per track (lyrics.py). Where in the track the music is
+comes from the same clock as the music video's (`_music_time`); frame() is called again when the next
+line is due (a moment after: LINE_LATE), and a new line fades in over the last one (LINE_FADE). With
+the music video where the cover is they are under it; over the whole screen, the video stands alone.
 """
 from __future__ import annotations
 
@@ -33,7 +41,7 @@ from functools import lru_cache
 
 from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
-from .. import musicvideo, render, songplace
+from .. import lyrics, musicvideo, render, songplace
 from ..config import config_dir
 from ..render import H, W
 from . import video
@@ -49,6 +57,11 @@ OFF = 4.0              # seconds the video may be off the music before it is ope
 OPENING = 2.0          # ... and how far ahead of the music it is opened: that is how long opening takes
 ADDRESS_GOOD = 1200.0  # seconds a video's address is used again without asking YouTube
 VIDEO_LINES = {"cover": 480, "screen": 720}        # the stream asked for: the cover's place is 392 pixels, the screen 640
+# The lyrics
+LINE_FADE = 0.2        # seconds a line of the lyrics takes to fade in over the one before
+LINE_LATE = 0.01       # frame() is wanted this long after the next line is due: not a hair before it, which would
+                       # leave the line for the call after
+USUAL_TICK = 0.5       # how often frame() is called when the mode does not say (engine.TICK)
 
 
 @dataclass(frozen=True)
@@ -129,8 +142,9 @@ def put_clip(canvas: Image.Image, frame, layout: str, compact: bool, box: tuple[
     canvas.paste(video.picture(frame, "fill", (size, size), box), (x, top), _round_corners(size))
 
 
-def render_base(track: Track, layout: str = "full", compact: bool = False) -> Image.Image:
-    """The picture without the progress bar. `compact` leaves room for the bar under the artist."""
+def render_base(track: Track, layout: str = "full", compact: bool = False, words: bool = True) -> Image.Image:
+    """The picture without the progress bar. `compact` leaves room for the bar under the artist. Without
+    `words` the title and the artist are left out: the lyrics are where they were (draw_lyrics)."""
     art = None
     if track.art:
         try:
@@ -153,7 +167,7 @@ def render_base(track: Track, layout: str = "full", compact: bool = False) -> Im
     canvas.paste((0, 0, 0), (0, 0), shadow.filter(ImageFilter.GaussianBlur(14)))
     canvas.paste(cover, (x, top), mask)
 
-    if not art_only:
+    if not art_only and words:
         d = ImageDraw.Draw(canvas)
         title_font, artist_font = render.font(render.BOLD, 34), render.font(render.REGULAR, 26)
         y = top + size + (20 if compact else 26)
@@ -179,6 +193,58 @@ def draw_progress(canvas: Image.Image, elapsed: float, length: float, playing: b
     if not playing:
         for left in (W / 2 - 8, W / 2 + 3):
             d.rectangle([left, y + 20, left + 5, y + 37], fill=(225, 225, 230, 255))
+
+
+LYRIC_SIZES = (31, 27, 24)    # the sung line's type: as large as the title, smaller for a long line
+
+
+def halves(d: ImageDraw.ImageDraw, text: str, fnt, width: int) -> list[str] | None:
+    """A line in one piece if it fits, else in two of about the same width (a word alone on the second
+    looks lost); None when two will not do."""
+    if d.textlength(text, font=fnt) <= width:
+        return [text]
+    words, best = text.split(), None
+    for cut in range(1, len(words)):
+        two = [" ".join(words[:cut]), " ".join(words[cut:])]
+        widest = max(d.textlength(part, font=fnt) for part in two)
+        if widest <= width and (best is None or widest < best[0]):
+            best = (widest, two)
+    return best[1] if best else None
+
+
+def draw_lyrics(canvas: Image.Image, line: str, after: str = "") -> None:
+    """The line of the lyrics that is sung, where the title and the artist are in a compact picture (one
+    with the bar), as large as the title on one or two lines; a long one smaller, and on three lines
+    before any of it is left out. Under it the one after it, smaller and dim."""
+    d = ImageDraw.Draw(canvas)
+    _, top, size = cover_box("full", True)
+    width = W - 48
+    for points in LYRIC_SIZES:
+        big = render.font(render.BOLD, points)
+        lines = halves(d, line, big, width)
+        if lines:
+            break
+    else:
+        lines = render.wrap(d, line, big, width, 3)
+    step = round(points * 1.32)
+    small = render.font(render.REGULAR, 23)
+    upper, lower = top + size + 14, 582                       # from under the cover to above the bar
+    y = upper + max(0, (lower - upper - (len(lines) * step + (38 if after else 0))) // 2)
+    said = []                                                 # (where, text, font, colour)
+    for text in lines:
+        said.append(((W / 2, y), text, big, (255, 255, 255)))
+        y += step
+    if after:
+        said.append(((W / 2, y + 7), render.fit(d, after, small, W - 64), small, (196, 197, 208)))
+    # a soft shadow under the words, so that they read on a light cover too
+    box = (0, upper - 16, W, H - 40)
+    ink = Image.new("L", (box[2] - box[0], box[3] - box[1]), 0)
+    di = ImageDraw.Draw(ink)
+    for (x, y), text, fnt, _ in said:
+        di.text((x - box[0], y - box[1] + 2), text, font=fnt, fill=150, anchor="ma")
+    canvas.paste((0, 0, 0), box, ink.filter(ImageFilter.GaussianBlur(5)))
+    for at, text, fnt, colour in said:
+        d.text(at, text, font=fnt, fill=colour, anchor="ma")
 
 
 def render_track(track: Track, layout: str = "full", progress: tuple[float, float, bool] | None = None) -> Image.Image:
@@ -248,6 +314,13 @@ class NowPlaying(Mode):
         Setting("layout", "Layout", "choice", "full", (("full", "Cover with title and artist"), ("art", "Cover only")),
                 hint="With the direct drawing firmware the first layout also shows how far into the track the player "
                      "is. On DeepCool's own firmware “Cover only” rewrites the display only when the album changes."),
+        Setting("lyrics", "Lyrics", "choice", "off", (("off", "Off"), ("on", "In place of title and artist")),
+                hint="The words of the track as they are sung, a line at a time with the next one under it, where "
+                     "the title and the artist are; those come back between verses and for a track without lyrics. "
+                     "The lyrics are from LRCLIB (lrclib.net), a free collection: the artist, title, album and "
+                     "length go to it once per track. Only lyrics with times to their lines are taken. With the "
+                     "first layout, for a player that says how far into the track it is; needs the direct drawing "
+                     "firmware."),
         Setting("video", "Music video", "choice", "off",
                 (("off", "Off"), ("cover", "Where the cover is"), ("screen", "Over the whole screen")),
                 hint="The track's own music video from YouTube, without its sound, in step with the music. Only a "
@@ -290,6 +363,13 @@ class NowPlaying(Mode):
         self._place = None                                 # listens for where in the video the song is, while a video plays
         self._lead: float | None = None                    # seconds the video is ahead of the music; None: not heard yet
         self._longer = False                               # the video is longer than the track: no picture before that
+        # the lyrics:
+        self._kept_lyrics = lyrics.Kept(config_dir() / "lyrics.json")
+        self._find_lyrics = lyrics.find
+        self._lyrics_key: str | None = None                # the track these are about
+        self._lines: list[tuple[float, str]] | None = None     # its lyrics, (seconds, line): None not known yet, [] none
+        self._lyrics_finding: asyncio.Future | None = None # the question for them, while it is asked
+        self._sung: tuple | None = None                    # what the last picture had where the title is: a line, or None
 
     async def _track(self) -> Track | None:
         if self._manager is None:
@@ -433,12 +513,69 @@ class NowPlaying(Mode):
             clip.seek(at + OPENING)
         return seq, frame
 
+    # ------------------------------------------------------------ the lyrics
+    def _lyric_lines(self, track: Track) -> list[tuple[float, str]] | None:
+        """The track's lyrics, (seconds, line): [] when it has none, None while they are asked for. Asked of
+        LRCLIB in a thread, once per track; what it says is kept, a question that went wrong is not (no net:
+        asked again the next time the track plays)."""
+        known = bool(track.title and track.artist and track.duration)
+        key = musicvideo.Found.key(track.artist, track.title, track.duration) if known else None
+        if key != self._lyrics_key:                        # another track
+            self._lyrics_key, self._lyrics_finding, self._lines = key, None, [] if key is None else None
+            if key is not None:
+                kept = self._kept_lyrics.get(track.artist, track.title, track.duration)
+                if kept is not None:
+                    self._lines = lyrics.parse(kept)
+                else:
+                    self._lyrics_finding = asyncio.ensure_future(asyncio.to_thread(
+                        self._find_lyrics, track.artist, track.title, track.album, track.duration))
+        if self._lyrics_finding is not None and self._lyrics_finding.done():
+            finding, self._lyrics_finding = self._lyrics_finding, None
+            try:
+                lrc = finding.result()
+                self._kept_lyrics.put(track.artist, track.title, track.duration, lrc)
+                self._lines = lyrics.parse(lrc)
+            except Exception:                              # noqa: BLE001  (no net: not kept)
+                self._lines = []
+        return self._lines
+
+    def _words(self, track: Track, layout: str, compact: bool) -> tuple[tuple | None, float | None]:
+        """What goes where the title and the artist are, with the lyrics on: (the line's index, the line, the
+        one after it), or None for the title and the artist (lyrics off or not found, a pause in the
+        singing, before the first line); and in how many seconds that changes, None when it does not."""
+        if self.values.get("lyrics") != "on" or layout == "art" or not compact:
+            return None, None
+        lines = self._lyric_lines(track)
+        self.status += " · lyrics" if lines else " · looking for its lyrics" if lines is None else " · no lyrics for it"
+        at = self._music_time()
+        if not lines or (at is None and track.position is None):
+            return None, None
+        index, until = lyrics.sung(lines, track.position if at is None else at)
+        if not track.playing:
+            until = None                                   # paused: the line stays
+        if index is None:
+            return None, until
+        after = lines[index + 1][1] if index + 1 < len(lines) else ""
+        return (index, lines[index][1], after), until
+
+    def _base_for(self, track: Track, layout: str, key, compact: bool, words: bool) -> Image.Image:
+        """The picture without its bar (render_base), made once for a track: with its title and artist, and
+        without them for the lyrics."""
+        of = (key, layout, compact)
+        if self._base is None or self._base[0] != of:
+            self._base = (of, {})
+        made = self._base[1]
+        if words not in made:
+            made[words] = render_base(track, layout, compact, words)
+        return made[words]
+
     async def close(self) -> None:
         self._drop_clip()
 
     async def frame(self):
         now = time.monotonic()
-        if self._clip is not None and self._polled[1] is not None and now - self._polled[0] < POLL:
+        lyrics_on = self.direct and self.values.get("lyrics") == "on" and bool(self._lines)
+        if (self._clip is not None or lyrics_on) and self._polled[1] is not None and now - self._polled[0] < POLL:
             at = self._music_time()                        # no need to ask Windows again yet
             track = replace(self._polled[1], position=self._polled[1].position if at is None else at)
         else:
@@ -478,22 +615,23 @@ class NowPlaying(Mode):
             progress = (int(track.position), int(track.duration), track.playing)
         how = self.values["video"]
         clip = self._video(track, now) if how != "off" else None
+        words, until = self._words(track, layout, progress is not None)
         if clip is not None:
             self.tick, self._fade = video.TICK, None
             self.status += " · music video"
-            look = ("clip", clip[0], layout, how, progress)
+            words = words if how == "cover" else None      # (over the whole screen: the video alone)
+            look = ("clip", clip[0], layout, how, progress, words)
             if look == self._look:
                 return None
-            self._look, self._shown = look, key
+            self._look, self._shown, self._sung = look, key, words
             box = self._bars.box(clip[1])                  # a video in a wide format: without the bars it has for that
             if how == "screen":
                 picture = video.picture(clip[1], "fill", box=box)
             else:
-                of = (key, layout, progress is not None)
-                if self._base is None or self._base[0] != of:
-                    self._base = (of, render_base(track, layout, compact=progress is not None))
-                picture = self._base[1].copy()
+                picture = self._base_for(track, layout, key, progress is not None, words is None).copy()
                 put_clip(picture, clip[1], layout, progress is not None, box)
+                if words is not None:
+                    draw_lyrics(picture, *words[1:])
                 if progress is not None:
                     draw_progress(picture, *progress)
             self._last = picture
@@ -502,23 +640,29 @@ class NowPlaying(Mode):
             self.status += " · listening for where its video begins" if self._place.state != "failed" else ""
         if self._fade is None:                             # (a fade sets its own pace)
             self.tick = WAIT_TICK if how != "off" and (self._finding is not None or self._clip is not None) else None
-        look = (key, layout, progress)
+            if until is not None and until < (self.tick or USUAL_TICK):
+                self.tick = until + LINE_LATE          # called again when the next line is due
+        look = (key, layout, progress, words)
         if look == self._look and self._fade is None:
             return None
-        of = (key, layout, progress is not None)
-        if self._base is None or self._base[0] != of:
-            self._base = (of, render_base(track, layout, compact=progress is not None))
-        picture = self._base[1].copy()
+        picture = self._base_for(track, layout, key, progress is not None, words is None).copy()
+        if words is not None:
+            draw_lyrics(picture, *words[1:])
         if progress is not None:
             draw_progress(picture, *progress)
-        if key != self._shown and self._last is not None and self._fade is None:
-            self._fade = (self._last, now)
-        self._shown, self._look = key, look
+        if self._last is not None and self._fade is None:
+            if key != self._shown:
+                self._fade = (self._last, now, FADE)
+            elif words != self._sung:                      # another line: it fades in too, more quickly
+                self._fade = (self._last, now, LINE_FADE)
+        self._shown, self._look, self._sung = key, look, words
         if self._fade is not None:
-            done = (now - self._fade[1]) / FADE
+            done = (now - self._fade[1]) / self._fade[2]
             if done < 1:
                 self.tick = FADE_TICK
                 return Image.blend(self._fade[0], picture, done)
             self._fade, self.tick = None, None
+            if until is not None and until < USUAL_TICK:
+                self.tick = until + LINE_LATE
         self._last = picture
         return picture
