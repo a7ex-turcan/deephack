@@ -17,6 +17,23 @@ How it works:
   screen, deephack is paused): the stream is closed, and opened again where it was when frames are wanted.
 - At its end the video starts again. A stream that breaks off, or an address that has expired (YouTube's
   last some hours), is opened afresh at the same place.
+- **A link to a YouTube playlist plays its videos one after the other** (`Playlist`; a setting has it
+  play the one video as before), and the first again after the last. A link to a video in a playlist
+  ("watch?v=…&list=…") begins with that video, at once: its list is asked for meanwhile, by a thread of
+  its own, and until it has come there is the one video. A link to the playlist alone waits for the
+  list and begins with its first. The list is the videos' names and links (yt-dlp's `extract_flat`:
+  one question for a hundred of them, 1 to 2.4 s on 18 Dec 2026 for one of fourteen); where a video's
+  stream is gets asked as it comes up, as for any link. One of YouTube's mixes ("list=RD…") has no end,
+  and its first fifty are taken. A video that is not there (private, removed, not for this country) is
+  passed over, and one whose stream will not open three times in a row; a site that answers nothing at
+  all (no connection, YouTube's check for bots) is asked again for the same video. Previous and Next
+  (`act`) go through the list; without one, Previous is the video's beginning.
+  **Where the next video is gets asked half a minute before this one ends** (`AHEAD`), by a thread of
+  its own, so that the next one opens when this one is over. Asked only then, the last picture stood
+  for as long as YouTube took to say: on the cooler on 18 Dec 2026, a day YouTube wanted a login from
+  this PC, 9.0 s at the end of a video, and 4.9 to 8.9 s after Next and Previous (one of the videos
+  took YouTube 8.7 s both times it was asked for, another 3.3 and 3.8; why is not known); asked
+  ahead, 0.1 and 0.7 s at the ends of the next two.
 - **One that will not open is tried again**, five seconds later, then ten, twenty and so on, every two
   minutes at the most (`RETRY_MOST`): YouTube's check for bots, once it has this PC down as one, refuses
   every video for hours, and asking it every few seconds does not help that. From the second failure in
@@ -45,7 +62,8 @@ How it works:
   the sound starts there too. Not for a place in the first or last fifteen seconds, a video shorter
   than two minutes or a live stream (it has no length): those start from the beginning. Not for TikTok.
   Against YouTube on 4 Dec 2026: closed at 1:02 of ten minutes, the next picture was from 1:02, 1.3 s
-  after the mode was made; a place 1:02:05 into a video of two hours, 4 s.
+  after the mode was made; a place 1:02:05 into a video of two hours, 4 s. For a playlist it is which
+  of its videos played and where that was; that video then, whatever the place in it.
 
 - **Black bars that are part of the video's picture are cut off** (`Bars`; a setting leaves them). A film
   in a wide format is a picture of 1280 x 536 in a frame of 1280 x 720, and filling the screen with the
@@ -58,9 +76,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import threading
 import time
+import urllib.parse
 from collections import deque
+from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 
@@ -113,6 +134,24 @@ PLACE_EVERY = 20.0          # seconds between two notes of where the video is, w
 PLACE_EDGE = 15.0           # a place this near to a video's beginning or its end is not kept: from the beginning
 PLACE_LEAST = 120.0         # ... nor one in a video shorter than this
 PLACES = 10                 # videos whose place is kept: those played last
+# A playlist (Playlist)
+LIST_MOST = 1000            # videos of a playlist that are asked for: ten questions to YouTube, a hundred each
+MIX_MOST = 50               # ... and of one of YouTube's mixes ("list=RD…"), which has no end
+LIST_RETRY = 60.0           # seconds before a list that would not come is asked for again
+LIST_GOOD = 3600.0          # seconds a list is good for: after that it is asked for anew when its last video has played
+AHEAD = 30.0                # seconds before a video's end at which the next one's address is asked for: YouTube took
+                            # 3 to 9 s to say it on 18 Dec 2026 (with a login, which it wanted of this PC that
+                            # day), and the last picture stood for as long
+AHEAD_WAIT = 30.0           # ... and how long the next video waits for that asking, when its turn comes first
+GONE_MOST = 5               # videos in a row that are passed over at one opening because they are not there
+STUCK = 3                   # openings in a row that failed, of a video the site did hand out: on to the next one
+WATCH = "https://www.youtube.com/watch?v="
+NOT_THERE = ("[Private video]", "[Deleted video]")       # what YouTube's list calls such a video
+EMPTY = "This playlist has no videos that can be played"
+# what yt-dlp says of a video that is not there for us, and will not be in a minute either. (Not "Requested
+# format is not available", which is YouTube not handing out streams, and not its check for bots.)
+GONE = re.compile(r"video unavailable|video is(n't| not| no longer) available|private video|video has been removed|"
+                  r"confirm your age|members|premieres in|will begin in|blocked it|in your country|been terminated", re.I)
 OPEN_TIMEOUT = (15.0, 15.0)     # seconds to open the address, and to wait for more of it
 # what to ask YouTube for: H.264 when there is one (every ffmpeg decodes it, fast), and no more lines than needed
 FORMATS = "bestvideo[height<={0}][vcodec^=avc1]/bestvideo[height<={0}]/best[height<={0}]/best"
@@ -185,8 +224,53 @@ class LinkError(RuntimeError):
     """The site would not say where the video is. (YouTube may have changed: a newer yt-dlp can help.)"""
 
 
+def named(source: str) -> tuple[str, str]:
+    """The playlist and the video a YouTube link names: their ids, "" for what it does not name. A link to
+    another site names neither here, and neither does a file."""
+    if not ytdlp.of_youtube(source):
+        return "", ""
+    link = source.strip()
+    parts = urllib.parse.urlsplit(link if "://" in link else "https://" + link)
+    query = urllib.parse.parse_qs(parts.query)
+    path = [part for part in parts.path.split("/") if part]
+    video = (query.get("v") or [""])[0]
+    if not video and path and (parts.hostname or "").lower().endswith("youtu.be"):
+        video = path[0]
+    elif not video and len(path) > 1 and path[0] in ("shorts", "embed", "live", "v") and path[1] != "videoseries":
+        video = path[1]
+    return (query.get("list") or [""])[0], video
+
+
+@dataclass(frozen=True)
+class Entry:
+    """A video of a playlist."""
+    id: str
+    link: str
+    title: str = ""
+    seconds: float = 0.0
+
+
+def listing(source: str, most: int | None = None) -> tuple[str, list[Entry]]:
+    """A playlist's name and its videos, the first `most` of them: what they are called and their links,
+    as the site's list has them. Where their streams are is not asked (yt-dlp's `extract_flat`): that
+    would be a question for every one of them. The videos the list itself calls private or deleted are
+    left out. No videos: the link is to no playlist."""
+    if most is None:
+        most = MIX_MOST if named(source)[0].startswith("RD") else LIST_MOST
+    info = ytdlp.extract(source, noplaylist=False, extract_flat="in_playlist", playlistend=most)
+    entries = [Entry(str(entry["id"]), entry["url"], entry.get("title") or "", float(entry.get("duration") or 0))
+               for entry in info.get("entries") or () if entry and entry.get("id") and entry.get("url")
+               and entry.get("title") not in NOT_THERE]
+    return info.get("title") or "", entries
+
+
 def _ask(source: str, wanted: str) -> dict:
     """What yt-dlp finds out about a link."""
+    listed, video = named(source)
+    if listed and not video:                                 # a playlist, and none of its videos named: its first.
+        first = listing(source, 1)[1]                        # (Asked as a video, the whole list is gone through.)
+        if first:
+            source = first[0].link
     return ytdlp.extract(source, noplaylist=True, format=wanted)         # (yt-dlp takes a second to load: only now)
 
 
@@ -194,7 +278,8 @@ def resolve(source: str, lines: int = 720, sound: bool = False) -> tuple[str, di
     """Where to read the video from: (address, options for opening it, title, address of its sound). A
     file on this PC is its own address; for anything else yt-dlp asks the site (YouTube and a great many
     others) for a stream of at most that many lines. The sound's address is None when it was not asked
-    for, and when it is in the same stream as the picture."""
+    for, and when it is in the same stream as the picture. Of a playlist it is one video: the one the
+    link names, or the first (`Playlist` is what plays them all)."""
     if is_file(source):
         path = Path(source).expanduser()
         return str(path), {}, path.stem, None
@@ -209,7 +294,7 @@ def resolve(source: str, lines: int = 720, sound: bool = False) -> tuple[str, di
             info = _ask(source, wanted)                      # with the newer one
         except Exception as again:                           # noqa: BLE001
             raise LinkError(brief(again)) from again
-    if info.get("entries"):                                  # a playlist after all: its first video
+    if info.get("entries"):                                  # a playlist after all (another site's): its first video
         info = next(iter(info["entries"]))
     ytdlp.wait_until_ready(info)                             # (an address that is opened too soon answers 403)
     parts = info.get("requested_formats") or [info]          # picture and sound apart, or one stream with both
@@ -244,6 +329,120 @@ class Kept:
     def forget(self) -> None:
         self._kept = None
 
+    def give(self, asked: tuple, when: float, answer: tuple) -> None:
+        """An answer somebody else has asked for (a playlist's next video, ahead of its time): what
+        `resolve` was asked with, when, and what it said. Used like one that was kept."""
+        self._kept = (asked, when, answer)
+
+
+class Playlist:
+    """The videos of a link to a playlist, and which of them plays.
+
+    `current()` is the one to play now; `step()` goes on to the next, or back to the one before: after
+    the last comes the first again, and before the first the last. `number()` says where that is.
+
+    The list is asked of the site (`listing`) by a thread of its own, while the video that the link
+    names plays already: until the list has come there is that one video, and no other to step to. A
+    link that names none, the playlist alone, has nothing to play until then: `current()` asks for the
+    list itself, and raises what went wrong with that. A list that would not come is asked for again
+    after LIST_RETRY, whenever the video is asked for.
+
+    `at`: the video to be at (where the app was closed) in place of the one the link names. One that the
+    list has not got, the link's own or that one, plays all the same, and the list's first is next.
+
+    A list is not what it was a day later: videos are added to a playlist, and one of YouTube's mixes
+    is another every time. So it is asked for anew, by the thread again, when its last video has played
+    and it is older than LIST_GOOD; the old one goes on until the new one has come."""
+
+    def __init__(self, source: str, at: str = "", ask=None, clock=time.monotonic):
+        self.source, self.title = source, ""
+        self._ask, self._clock = ask or (lambda link: listing(link)), clock
+        self._want = at or named(source)[1]      # the video to be at where the list has not got it ("": its first)
+        self._entries: list[Entry] = []
+        self._index = -1                         # which of them plays. -1: `_want`, none of them
+        self._known = False                      # the list has come (and may have no videos: no playlist, then)
+        self._asked = float("-inf")              # when it was last asked for
+        self._asking: threading.Thread | None = None
+        self._lock = threading.Lock()
+
+    def _now(self) -> Entry | None:
+        if self._index >= 0:
+            return self._entries[self._index]
+        return Entry(self._want, WATCH + self._want) if self._want else None
+
+    def _fetch(self) -> None:
+        """Ask for the list and take it: we are at the video that played, where the new list has it."""
+        title, entries = self._ask(self.source)
+        with self._lock:
+            playing = self._now()
+            self.title, self._entries, self._known = title, entries, True
+            if playing is None:
+                self._index = 0 if entries else -1
+            else:
+                self._want = playing.id
+                self._index = next((i for i, entry in enumerate(entries) if entry.id == playing.id), -1)
+
+    def _quietly(self) -> None:
+        try:
+            self._fetch()
+        except Exception:                        # noqa: BLE001  (whatever a site can do wrong: asked again later)
+            pass
+
+    def _in_time(self, after: float) -> None:
+        """Have the list asked for by a thread of its own, unless it was within the last `after` seconds."""
+        with self._lock:
+            if (self._asking is not None and self._asking.is_alive()) or self._clock() - self._asked < after:
+                return
+            self._asked = self._clock()
+            self._asking = threading.Thread(target=self._quietly, name="video playlist", daemon=True)
+            self._asking.start()
+
+    def current(self) -> Entry:
+        """The video to play now. Raises LinkError when there is none: the list would not come, or is empty."""
+        with self._lock:
+            entry, known = self._now(), self._known
+        if entry is not None:
+            if not known:
+                self._in_time(LIST_RETRY)
+            return entry
+        if not known:                            # nothing to play before the list is there: asked here, and waited for
+            self._asked = self._clock()
+            try:
+                self._fetch()
+            except Exception as error:           # noqa: BLE001
+                raise LinkError(brief(error)) from error
+            with self._lock:
+                entry = self._now()
+        if entry is None:
+            raise LinkError(EMPTY)
+        return entry
+
+    def step(self, by: int) -> bool:
+        """To the next video (+1) or the one before (-1). False: there is no list (yet) to step in."""
+        with self._lock:
+            count, was = len(self._entries), self._index
+            if not count:
+                return False
+            self._index = (0 if by > 0 else count - 1) if was < 0 else (was + by) % count
+            round_again = by > 0 and was == count - 1
+        if round_again:
+            self._in_time(LIST_GOOD)
+        return True
+
+    def number(self) -> tuple[int, int] | None:
+        """Which of the list's videos plays, counted from 1, and how many it has. None: not one of them."""
+        with self._lock:
+            return (self._index + 1, len(self._entries)) if self._index >= 0 else None
+
+    def following(self, playing: str) -> Entry | None:
+        """The video that comes after the one that plays (its id). None: no list (yet); or it is the same
+        one; or the list is at another video already, which the player has yet to be sent to."""
+        with self._lock:
+            count, now = len(self._entries), self._now()
+            if not count or now is None or now.id != playing or (count == 1 and self._index == 0):
+                return None
+            return self._entries[(self._index + 1) % count if self._index >= 0 else 0]
+
 
 class Places:
     """Where videos were when they were last played, kept in a file, so that one goes on there after the
@@ -252,7 +451,11 @@ class Places:
 
     No place is kept for a video with no length (a live stream has nowhere to go back to), for a short
     one, or for a place at its very beginning or end: such a video starts from its beginning, and what
-    was kept for it is forgotten."""
+    was kept for it is forgotten.
+
+    For a playlist there is a fourth thing: `which` of its videos played (its id), and the place is in
+    that one. That is kept whatever the place: a list of short videos goes on with the one it was at,
+    from that one's beginning."""
 
     def __init__(self, path: Path, clock=time.time):
         self.path, self._clock = path, clock
@@ -262,17 +465,23 @@ class Places:
             known = json.loads(self.path.read_text(encoding="utf8"))
         except (OSError, ValueError):
             return {}
-        return {source: kept for source, kept in known.items() if isinstance(kept, list) and len(kept) == 3
-                and all(isinstance(n, (int, float)) for n in kept)} if isinstance(known, dict) else {}
+        return {source: kept for source, kept in known.items() if isinstance(kept, list) and len(kept) in (3, 4)
+                and all(isinstance(n, (int, float)) for n in kept[:3]) and all(isinstance(which, str) for which in kept[3:])
+                } if isinstance(known, dict) else {}
 
     def at(self, source: str) -> float:
         """Seconds into the video to go on from; 0: from its beginning."""
         return float(self._known().get(source, (0.0,))[0])
 
-    def keep(self, source: str, at: float, duration: float) -> None:
+    def which(self, source: str) -> str:
+        """The video of a playlist to go on with; "": the one its link names."""
+        return "".join(self._known().get(source, ())[3:])
+
+    def keep(self, source: str, at: float, duration: float, which: str = "") -> None:
         known = self._known()
-        if duration >= PLACE_LEAST and PLACE_EDGE <= at <= duration - PLACE_EDGE:
-            known[source] = [round(at, 1), round(duration, 1), round(self._clock())]
+        worth = duration >= PLACE_LEAST and PLACE_EDGE <= at <= duration - PLACE_EDGE
+        if worth or which:
+            known[source] = [round(at, 1) if worth else 0.0, round(duration, 1), round(self._clock()), *([which] if which else [])]
         elif known.pop(source, None) is None:
             return                                           # nothing was kept, and nothing is
         known = dict(sorted(known.items(), key=lambda kept: kept[1][2])[-PLACES:])
@@ -514,6 +723,8 @@ class Player:
     By itself it plays one video over and over. For a list of them: `resolve` is asked where the video
     is every time one is opened, so it can name another; `on_end` is called at a video's end and
     `on_error` when one would not play, before the next is opened; `skip()` opens the next at once.
+    (`on_error` is for short videos: with it a stream that breaks off is the end of that video, and
+    without it the video goes on where it was.)
 
     Sound: `set_sound(True)` and the video's sound is played (`speaker` makes what plays it, see
     sound.py), as loud as `volume` says. The picture then goes by what is being heard. `silent` says
@@ -565,6 +776,11 @@ class Player:
         """Leave the video that is playing and open what `resolve` names now, from its beginning."""
         self._skipped = True
         self._hush()
+
+    def restart(self) -> None:
+        """For `resolve` to call while it is asked: what it names now is another video than the one that
+        was to go on, and plays from its beginning."""
+        self._resume = 0.0
 
     def seek(self, at: float) -> None:
         """Go on from another place in the video. It is opened anew there: a second or two."""
@@ -849,11 +1065,17 @@ class Video(Mode):
     glyph = ""
     quality = QUALITY
     needs_direct = True
-    actions = (("back", "−10 s"), ("forward", "+10 s"), ("pause", "Pause"), ("mute", "Mute"))
+    actions = (("back", "−10 s"), ("forward", "+10 s"), ("pause", "Pause"), ("mute", "Mute"),
+               ("previous", "Previous"), ("next", "Next"))
     settings = (
         Setting("source", "Video", "file", "", placeholder="https://www.youtube.com/watch?v=…",
-                hint="A YouTube link (most other video sites work too), or a video file on this PC. It is read as it "
-                     "plays, not downloaded, and starts again at its end."),
+                hint="A YouTube link, to a video or to a playlist (most other video sites work too), or a video file on "
+                     "this PC. It is read as it plays, not downloaded, and starts again at its end."),
+        Setting("list", "A link to a playlist", "choice", "all",
+                (("all", "Plays all its videos"), ("one", "Plays the one video, over and over")),
+                hint="All of them: one after the other from the video the link is to, and the first again after the "
+                     "last. Previous and Next go through them. A link YouTube made while you watched something in a "
+                     "playlist, or in one of its mixes, is such a link too."),
         Setting("fit", "Picture", "choice", "fill", (("fill", "Fill the screen"), ("fit", "The whole picture, with bars")),
                 hint="A wide picture fills the screen with its middle."),
         Setting("bars", "Black bars in the video", "choice", "cut", (("cut", "Cut them off"), ("keep", "Leave them")), live=True,
@@ -861,16 +1083,28 @@ class Video(Mode):
                      "the sides of an upright one. They are found as the video plays, and what is between them fills the "
                      "screen (or is shown whole). When something shows in them, subtitles for one, they are back."),
         SOUND, PAUSE_KEY, BACK_KEY, FORWARD_KEY, MUTE_KEY,
+        Setting("next_key", "Key for the next video", "shortcut", "", action="next",
+                hint="Of a playlist, whatever window is in front. Empty: no key."),
+        Setting("previous_key", "Key for the one before", "shortcut", "", action="previous",
+                hint="Where there is no playlist: for the video's beginning."),
     )
-    keeps_place = True                           # a video goes on where it was when it was last played (Places)
+    keeps_place = True                          # a video goes on where it was when it was last played (Places)
 
     def __init__(self, values: dict | None = None, player=Player):
         super().__init__(values)
         self._make_player = player
         self._player: Player | None = None
         self._places = Places(config_dir() / PLACES_NAME) if self.keeps_place else None
+        self._list: Playlist | None = None       # the playlist the link is to, when its videos are all to play
+        self._sent: tuple[Entry, int] | None = None      # the video of it the player was last sent to, and the number
+                                                         # of the frame that was up then: what came since is that video's
+        self._passed = 0                         # the failures in a row at which the list was last stepped on (STUCK)
+        self._look_ahead = None                  # asks where the list's next video is, before this one ends (AHEAD)
+        self._ahead: tuple | None = None         # ... what was asked so (the link and how), when, the answer (None: not
+                                                 # there yet, or it would not say), and the thread that is asking
         self._bars = Bars()                      # the black bars the video has in its picture, as far as they are known
         self._noted = (0.0, 0.0)                 # when the video's place was last written down, and what it was
+        self._noted_of = ""                      # ... and of which video of a playlist
         self._shown = 0                          # number of the frame handed over last
         self._still = False                      # the one picture for a cooler that cannot be drawn on has been made
         self._said: tuple[str, str] | None = None    # why it would not play, as the cooler was last shown it
@@ -888,8 +1122,77 @@ class Video(Mode):
 
     def _new_player(self, source: str) -> Player:
         lines = LINES.get(self.values["fit"], 720)
-        return self._make_player(source, Kept(lambda *asked: resolve(*asked),
-                                              lambda: (lines, bool(self._player and self._player.sound))))
+
+        def how() -> tuple:
+            return lines, bool(self._player and self._player.sound)
+
+        kept = Kept(lambda *asked: resolve(*asked), how)
+        if self.values.get("list") == "one" or not named(source)[0]:
+            return self._make_player(source, kept)
+        playlist = self._list = Playlist(source, self._places.which(source) if self._places is not None else "")
+
+        def ahead() -> None:
+            """Ask where the list's next video is, by a thread of its own, so that it is known when this
+            one ends. Once for a video: one that would not say is asked again when its turn comes, and
+            what is wrong with it is said then."""
+            sent, now = self._sent, time.monotonic()
+            entry = playlist.following(sent[0].id) if sent is not None else None
+            asked = (entry.link, *how()) if entry is not None else None
+            last = self._ahead
+            if asked is None or (last is not None and last[0] == asked and now - last[1] < ADDRESS_GOOD / 2):
+                return
+
+            def ask() -> None:
+                try:
+                    answer = resolve(*asked)
+                except LinkError as error:       # (kept too: that a video is not there need not be asked twice)
+                    answer = error
+                except Exception:                # noqa: BLE001  (whatever else can go wrong)
+                    return
+                if self._ahead is not None and self._ahead[0] == asked:
+                    self._ahead = (asked, time.monotonic(), answer, None)
+
+            thread = threading.Thread(target=ask, name="video ahead", daemon=True)
+            self._ahead = (asked, now, None, thread)
+            thread.start()
+
+        def asked_ahead(link: str) -> None:
+            """Hand `kept` what was asked ahead for this video, if it was, after waiting for an asking that
+            is on its way. Raises what that asking was told of a video that is not there."""
+            last, asked = self._ahead, (link, *how())
+            if last is None or last[0] != asked:
+                return
+            if last[3] is not None:
+                last[3].join(AHEAD_WAIT)
+                last = self._ahead
+            if last is None or last[0] != asked or last[2] is None:
+                return
+            self._ahead = None                   # (used once: what goes wrong with it after this is asked about anew)
+            if not isinstance(last[2], LinkError):
+                kept.give(asked, last[1], last[2])
+            elif GONE.search(str(last[2])) and time.monotonic() - last[1] < AHEAD + AHEAD_WAIT:
+                raise last[2]
+
+        def where(_source: str) -> tuple:
+            """Where the video is that the playlist is at. One that is not there is passed over."""
+            for _ in range(GONE_MOST):
+                entry, player = playlist.current(), self._player
+                if self._sent is None or self._sent[0].id != entry.id:
+                    self._sent = (entry, player.latest()[0] if player is not None else 0)
+                try:
+                    asked_ahead(entry.link)
+                    return kept(entry.link)
+                except LinkError as error:
+                    if not GONE.search(str(error)) or not playlist.step(+1):
+                        raise
+                    gone = error
+                    if player is not None:
+                        player.restart()         # (a place that was kept was in the one that is gone)
+            raise gone
+
+        where.forget = kept.forget
+        self._look_ahead = ahead
+        return self._make_player(source, where, on_end=lambda: playlist.step(+1))
 
     def _level(self) -> float:
         """How loud, 0 to 1, as the setting says. 0: no sound is wanted."""
@@ -920,8 +1223,13 @@ class Video(Mode):
                 player.volume = 0.0 if self._muted else self._level()
         elif action == "pause":
             self._pause(not self._paused)
-        elif action in ("back", "forward") and player is not None and player.latest()[1] is not None:
-            at = player.position + (JUMP if action == "forward" else -JUMP)
+        elif action in ("next", "previous") and self._list is not None and self._list.step(+1 if action == "next" else -1):
+            self._pause(False)                   # another video plays, also when the last one was paused
+            if player is not None:
+                player.skip()
+        elif action in ("back", "forward", "previous") and player is not None and player.latest()[1] is not None:
+            # (Previous with no playlist, or none yet: the video's beginning. Next is nothing then.)
+            at = 0.0 if action == "previous" else player.position + (JUMP if action == "forward" else -JUMP)
             if player.duration:
                 at = min(at, max(0.0, player.duration - 1.0))
             player.seek(at)
@@ -937,10 +1245,15 @@ class Video(Mode):
         player = self._player
         if self._places is None or player is None or player.latest()[1] is None:
             return
-        at = player.position
-        if at != self._noted[1]:                 # (a paused video is written down once)
-            self._places.keep(player.source, at, player.duration)
-        self._noted = (time.monotonic(), at)
+        at, which = player.position, ""
+        if self._list is not None and self._sent is not None:
+            entry, since = self._sent
+            which = entry.id
+            if player.latest()[0] <= since:      # it has not shown a picture of that one yet: the place is the last one's
+                at = 0.0
+        if at != self._noted[1] or which != self._noted_of:      # (a paused video is written down once)
+            self._places.keep(player.source, at, player.duration, *((which,) if which else ()))
+        self._noted, self._noted_of = (time.monotonic(), at), which
 
     def _picture(self, frame) -> Image.Image:
         """A frame as the screen's picture, without the black bars that are part of it where that is wanted."""
@@ -970,6 +1283,15 @@ class Video(Mode):
         seq, frame = player.latest()
         if self._peek is not None and (seq != self._peek[0] or time.monotonic() > self._peek[1]):
             self._peek = None
+        if (self._look_ahead is not None and player.state == "playing" and frame is not None
+                and 0 < player.duration - player.position < AHEAD):
+            self._look_ahead()                   # its end is near: where the next one is gets asked now
+        if player.failures < STUCK:
+            self._passed = 0
+        elif self._list is not None and player.state == "failed" and not player.link_failed and player.failures != self._passed:
+            self._passed = player.failures       # the site hands this video out and it will not play: the next one
+            if self._list.step(+1):              # (once for every failure from here on)
+                player.skip()
         if not self._paused or self._peek is not None or frame is None or not self.direct:
             player.ask()                         # (paused: it is not asked, and closes its stream after a while)
         name = self._name(source)
@@ -995,7 +1317,10 @@ class Video(Mode):
             return await asyncio.to_thread(self._picture, frame)
         self._still = False
         length = f" of {clock_text(player.duration)}" if player.duration else ""
-        self.status = f"{name} · {clock_text(player.position)}{length}{' · paused' if self._paused else ''}{self._sound_note()}"
+        number = self._list.number() if self._list is not None else None
+        listed = " · video {} of {}".format(*number) if number else ""
+        self.status = (f"{name} · {clock_text(player.position)}{length}{listed}{' · paused' if self._paused else ''}"
+                       f"{self._sound_note()}")
         if seq == self._shown:
             return None
         self._shown, self._said = seq, None

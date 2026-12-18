@@ -8,6 +8,10 @@ the release is cut.
 "Patch" is the direct drawing patch for the cooler's firmware. The app carries it and installs it from
 Settings; a newer one is offered there when the cooler has an older one.
 
+## Unreleased
+
+- **Video: YouTube playlists.** A link to a playlist plays its videos one after the other, from the one the link is to, and round again. **Previous** and **Next** are new buttons (and keys), and the window says which video of how many is on. After a restart it goes on with the video it was at. *A link to a playlist* on the mode's page plays the one video over and over, as before.
+
 ## 0.28.0 (2026-12-15)
 
 - **Now Playing: lyrics.** The line being sung can stand where the title and artist are, with the next one under it, each fading in as it is sung; the title comes back between verses and for tracks without lyrics. They come from LRCLIB, a free collection of lyrics, once per track. It is off unless you turn it on (Now Playing, Lyrics), and needs the direct drawing firmware.

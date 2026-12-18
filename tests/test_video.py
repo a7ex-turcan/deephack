@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import shutil
 import sys
+import threading
 import time
 import types
 
@@ -899,7 +900,7 @@ def test_the_mode_pauses_and_jumps(clip):
         mode.direct = True
         assert dict(Video.actions)["pause"] == "Pause" and {"back", "forward"} <= set(dict(Video.actions))
         assert {s.action: s.default for s in Video.settings if s.kind == "shortcut"} == {
-            "pause": "", "back": "", "forward": "", "mute": ""}           # keys for them where they are set
+            "pause": "", "back": "", "forward": "", "mute": "", "next": "", "previous": ""}      # keys for them where they are set
         mode.act("forward")                                  # nothing plays yet: nothing to jump in
         assert len(await frames(mode, 0.5)) >= 5
         mode.act("pause")
@@ -918,3 +919,402 @@ def test_the_mode_pauses_and_jumps(clip):
         await mode.close()
 
     run(watch())
+
+
+# ---------------------------------------------------------------- a playlist
+LIST = "https://www.youtube.com/watch?v=green&list=PLcolours"
+ALONE = "https://www.youtube.com/playlist?list=PLcolours"
+COLOURS = {"red": (200, 0, 0), "green": (0, 200, 0), "blue": (0, 0, 200)}
+
+
+@pytest.fixture(scope="module")
+def colours(tmp_path_factory):
+    """Three videos of one second each: red, green, blue. Where each is, by its name."""
+    folder, made = tmp_path_factory.mktemp("playlist"), {}
+    for name, colour in COLOURS.items():
+        made[name] = folder / f"{name}.mp4"
+        with av.open(str(made[name]), "w") as out:
+            stream = out.add_stream("mpeg4", rate=FPS)
+            stream.width, stream.height, stream.pix_fmt = *SIZE, "yuv420p"
+            for _ in range(FPS):
+                for packet in stream.encode(av.VideoFrame.from_image(Image.new("RGB", SIZE, colour))):
+                    out.mux(packet)
+            for packet in stream.encode():
+                out.mux(packet)
+    return made
+
+
+def colour_of(picture) -> str:
+    """Which of the three videos a picture is of; "none": a picture that is no video's (words on black)."""
+    r, g, b = picture.getpixel((240, 320))
+    return "none" if max(r, g, b) - min(r, g, b) < 60 else max((("red", r), ("green", g), ("blue", b)), key=lambda c: c[1])[0]
+
+
+class YouTube:
+    """YouTube, stood in for: a playlist of the three videos, and where each of them is. `down`: its list
+    does not come. `not_there`: what it says of a video in place of handing it out. `slow`: the seconds
+    it takes to say where a video is. `ahead`: how long before a video's end the next one is asked for
+    (video.AHEAD); not at all unless a test is about that, so that each video is asked for at its turn."""
+
+    def __init__(self, monkeypatch, colours, not_there=None, slow=0.0, ahead=0.0):
+        self.colours, self.not_there, self.slow, self.down = colours, dict(not_there or {}), slow, False
+        self.lists, self.videos = [], []
+        monkeypatch.setattr(video, "listing", self.listing)
+        monkeypatch.setattr(video, "resolve", self.resolve)
+        monkeypatch.setattr(video, "AHEAD", ahead)
+
+    def listing(self, link, most=None):
+        self.lists.append(link)
+        if self.down:
+            raise OSError("no connection")
+        return "Colours", [video.Entry(name, video.WATCH + name, f"The {name} one", 1.0) for name in COLOURS]
+
+    def resolve(self, link, lines=720, sound=False):
+        name = video.named(link)[1]
+        self.videos.append(name)
+        time.sleep(self.slow)
+        if name in self.not_there:
+            raise video.LinkError(self.not_there[name])
+        return str(self.colours[name]), {}, f"The {name} one", None
+
+
+async def shown(mode, seconds, presses=(), until=None, to=None):
+    """Run the mode as the engine would, for so long, or until something is so, or until the video of the
+    colour `to` is on screen; what was on screen, as (seconds, colour) whenever it changed."""
+    seen, started, presses = [], time.monotonic(), list(presses)
+    while (now := time.monotonic() - started) < seconds:
+        while presses and now >= presses[0][0]:
+            mode.act(presses.pop(0)[1])
+        picture = await mode.frame()
+        if picture is not None and (not seen or seen[-1][1] != colour_of(picture)):
+            seen.append((round(now, 2), colour_of(picture)))
+        if (until is not None and until()) or (seen and seen[-1][1] == to):
+            break
+        await asyncio.sleep(mode.tick or 0.05)
+    return seen
+
+
+def test_a_link_names_a_playlist_a_video_or_both():
+    assert video.named("https://www.youtube.com/watch?v=FGBhQbmPwH8&list=PLTT7zbo") == ("PLTT7zbo", "FGBhQbmPwH8")
+    assert video.named(ALONE) == ("PLcolours", "") and video.named(LIST) == ("PLcolours", "green")
+    assert video.named(" https://youtu.be/L93-7vRfxNs?list=PLTT7zbo&index=2 ") == ("PLTT7zbo", "L93-7vRfxNs")
+    assert video.named("music.youtube.com/watch?list=RDabc&v=abc&start_radio=1") == ("RDabc", "abc")      # one of its mixes
+    assert video.named("https://www.youtube.com/watch?v=abc") == ("", "abc")
+    assert video.named("https://www.youtube.com/shorts/abc?feature=share") == ("", "abc")
+    assert video.named("https://www.youtube.com/embed/videoseries?list=PLx") == ("PLx", "")
+    assert video.named("https://vimeo.com/showcase/1?list=PLx&v=abc") == ("", "")         # another site: not known here
+    assert video.named(r"C:\Videos\youtube.com watch v=abc&list=PLx.mp4") == ("", "")
+
+
+def test_a_playlists_videos_are_asked_for_as_a_list_and_not_each_for_itself(monkeypatch):
+    asked = []
+
+    class Stand:
+        def __init__(self, options):
+            self.options = options
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def extract_info(self, link, download):
+            asked.append((link, download, self.options))
+            if not self.options.get("extract_flat"):
+                return {"url": "https://stream.invalid/" + link.rpartition("=")[2], "title": "A title"}
+            return {"_type": "playlist", "title": "Colours", "entries": [
+                {"id": "red", "url": video.WATCH + "red", "title": "The red one", "duration": 61},
+                {"id": "gone", "url": video.WATCH + "gone", "title": "[Deleted video]", "duration": None},
+                {"id": "shut", "url": video.WATCH + "shut", "title": "[Private video]"},
+                None,
+                {"id": "blue", "url": video.WATCH + "blue", "title": "The blue one", "duration": None}]}
+
+    monkeypatch.setitem(sys.modules, "yt_dlp", types.SimpleNamespace(YoutubeDL=Stand))
+    title, entries = video.listing(LIST)
+    assert title == "Colours" and entries == [video.Entry("red", video.WATCH + "red", "The red one", 61.0),
+                                              video.Entry("blue", video.WATCH + "blue", "The blue one", 0.0)]
+    link, download, options = asked[0]
+    assert link == LIST and download is False and options["extract_flat"] == "in_playlist"
+    assert options["noplaylist"] is False and options["playlistend"] == video.LIST_MOST
+    video.listing("https://www.youtube.com/watch?v=red&list=RDred&start_radio=1")       # one of YouTube's mixes has no end
+    assert asked[1][2]["playlistend"] == video.MIX_MOST
+
+    # where one video is wanted of a link to the playlist alone: its first, and the list is not gone through for that
+    del asked[:]
+    assert video.resolve(ALONE)[0] == "https://stream.invalid/red"
+    assert [(link, options.get("playlistend"), options["noplaylist"]) for link, _, options in asked] == [
+        (ALONE, 1, False), (video.WATCH + "red", None, True)]
+    del asked[:]
+    assert video.resolve(LIST)[0] == "https://stream.invalid/PLcolours"                  # ... and of one to a video in it,
+    assert [(link, options["noplaylist"]) for link, _, options in asked] == [(LIST, True)]        # as it always was: that video
+
+
+def test_a_playlist_goes_from_video_to_video_and_round():
+    names, asked, now, come = ["red", "green", "blue"], [], [1000.0], threading.Event()
+
+    def ask(link):
+        asked.append(link)
+        assert come.wait(5)
+        if names == ["down"]:
+            raise OSError("no connection")
+        return "Colours", [video.Entry(name, video.WATCH + name, f"The {name} one") for name in names]
+
+    def listed(link=LIST, **more):
+        return video.Playlist(link, ask=ask, clock=lambda: now[0], **more)
+
+    def there(playlist):                                     # the thread that asks for the list has it
+        playlist._asking.join(5)
+        return playlist
+
+    # the video the link is to plays before the list has come, and until then there is no other
+    colours = listed()
+    assert colours.current() == video.Entry("green", video.WATCH + "green") and colours.number() is None
+    assert not colours.step(+1) and colours.current().id == "green" and colours.following("green") is None
+    come.set()
+    assert there(colours).current().title == "The green one" and colours.number() == (2, 3) and colours.title == "Colours"
+    assert colours.following("green").id == "blue" and colours.step(+1) and colours.current().id == "blue"
+    assert colours.following("blue").id == "red" and colours.following("green") is None      # (it is at another one already)
+    assert colours.step(+1) and colours.current().id == "red" and colours.number() == (1, 3)       # after the last, the first
+    assert colours.step(-1) and colours.current().id == "blue"                                       # ... and the other way
+    assert asked == [LIST]
+    # ... and after the last the list is asked for anew when it is old: there is one more video in it
+    now[0] += video.LIST_GOOD + 1
+    names.append("white")
+    assert colours.step(+1) and colours.current().id == "red"
+    assert there(colours).number() == (1, 4) and asked == [LIST, LIST]
+    names.remove("red")                                      # the one that plays is no longer in it: it plays all the same
+    now[0] += video.LIST_GOOD + 1
+    colours.step(-1), colours.step(+1)
+    assert there(colours).current() == video.Entry("red", video.WATCH + "red") and colours.number() is None
+    assert colours.step(+1) and colours.current().id == "green" and colours.number() == (1, 3)
+
+    # where it was when the app was closed, in place of the video the link is to
+    again = listed(at="blue")
+    assert again.current().id == "blue" and there(again).current().title == "The blue one" and again.number() == (2, 3)
+    # a video the list has not got plays, and the list's first is next (before it, its last)
+    other = listed("https://www.youtube.com/watch?v=black&list=PLcolours")
+    assert other.current().id == "black" and there(other).current().id == "black" and other.number() is None
+    assert other.following("black").id == "green"
+    assert other.step(-1) and other.current().id == "white" and other.step(+1) and other.current().id == "green"
+
+    # a link to the playlist alone has nothing to play until the list is there: it is waited for
+    assert listed(ALONE).current().id == "green"
+    names[:] = ["down"]
+    alone, before = listed(ALONE), len(asked)
+    for _ in range(2):                                       # (asked for again every time the video is)
+        with pytest.raises(video.LinkError, match="no connection"):
+            alone.current()
+    assert len(asked) == before + 2 and not alone.step(+1)
+    names[:] = []                                            # no videos in it
+    with pytest.raises(video.LinkError, match="no videos that can be played"):
+        listed(ALONE).current()
+    empty, before = listed(), len(asked)                     # ... and with a video named: that one, and the list is not
+    empty.current()                                          # asked for over and over
+    now[0] += video.LIST_RETRY + 1
+    assert there(empty).current().id == "green" and empty.number() is None and not empty.step(+1) and len(asked) == before + 1
+
+    # a list that would not come is asked for again, a minute later
+    names[:] = ["down"]
+    late, before = listed(), len(asked)
+    assert late.current().id == "green" and there(late).current().id == "green" and len(asked) == before + 1
+    now[0] += video.LIST_RETRY + 1
+    names[:] = ["green", "blue"]
+    assert late.current().id == "green" and there(late).number() == (1, 2) and len(asked) == before + 2
+
+
+def test_a_playlists_place_is_the_video_it_was_at_whatever_the_place_in_it(tmp_path):
+    path = tmp_path / "settings" / "video-places.json"
+    places = video.Places(path, clock=lambda: 1000.0)
+    places.keep(LIST, 300.0, 600.0, "blue")
+    assert (places.at(LIST), places.which(LIST)) == (300.0, "blue")
+    places.keep(LIST, 5.0, 60.0, "red")                      # a short video, at its beginning: that video, from there
+    assert (places.at(LIST), places.which(LIST)) == (0.0, "red")
+    places.keep("a video", 300.0, 600.0)                     # one video's place is what it was
+    assert json.loads(path.read_text(encoding="utf8")) == {LIST: [0.0, 60.0, 1000, "red"], "a video": [300.0, 600.0, 1000]}
+    assert places.which("a video") == "" and places.which("nothing") == ""
+    path.write_text(json.dumps({LIST: [10.0, 60.0, 1000, 7], "a video": [300.0, 600.0, 1000]}), encoding="utf8")
+    assert (places.at(LIST), places.which(LIST)) == (0.0, "") and places.at("a video") == 300.0       # not believed
+
+
+def test_the_mode_plays_a_playlists_videos_one_after_the_other(colours, monkeypatch):
+    youtube = YouTube(monkeypatch, colours)
+    mode = drawn(LIST)
+    seen = run(shown(mode, 2.6))
+    assert [colour for _, colour in seen] == ["green", "blue", "red"]           # from the one the link is to, and round
+    assert 0.7 < seen[1][0] - seen[0][0] < 1.6 and 0.7 < seen[2][0] - seen[1][0] < 1.6       # each for its second
+    assert mode.status.startswith("The red one · 0:0") and mode.status.endswith(" of 0:01 · video 1 of 3")
+    assert youtube.lists == [LIST] and youtube.videos == ["green", "blue", "red"]
+    run(mode.close())
+    assert dict(Video.actions)["next"] == "Next" and dict(Video.actions)["previous"] == "Previous"
+
+    alone = drawn(ALONE)                                     # a link to the playlist alone: from its first
+    seen = run(shown(alone, 1.5))
+    assert [colour for _, colour in seen] == ["red", "green"] and alone.status.endswith(" · video 2 of 3")
+    run(alone.close())
+
+
+def test_or_the_one_video_over_and_over(colours, monkeypatch):
+    youtube = YouTube(monkeypatch, colours)
+    mode = drawn(LIST, list="one")
+    seen = run(shown(mode, 2.4, presses=[(0.3, "next")]))
+    assert [colour for _, colour in seen] == ["green"] and mode._player.opened >= 2 and youtube.lists == []
+    assert mode.status.startswith("The green one · 0:0") and mode.status.endswith(" of 0:01")
+    run(mode.close())
+
+
+def test_next_and_previous_go_through_a_playlist(colours, monkeypatch):
+    YouTube(monkeypatch, colours)
+    mode = drawn(LIST)
+    pressed = [(0.5, "next"), (1.0, "next"), (1.5, "pause"), (1.7, "previous"), (2.2, "previous"), (2.7, "nothing")]
+    seen = run(shown(mode, 3.0, presses=pressed))
+    assert [colour for _, colour in seen] == ["green", "blue", "red", "blue", "green"]
+    for (at, _), press in zip(seen[1:], (0.5, 1.0, 1.7, 2.2)):         # the next one is on within a moment of the press,
+        assert 0 <= at - press < 0.4                                    # also when the last one was paused
+    assert "paused" not in mode.status and mode.status.endswith(" · video 2 of 3")
+    run(mode.close())
+
+
+def test_without_a_playlist_previous_is_the_videos_beginning_and_next_is_nothing(clip):
+    async def watch():
+        mode = drawn(clip)
+        await pictures_of(mode, 0.9)
+        mode.act("next")
+        await pictures_of(mode, 0.2)
+        assert mode._player.position > 0.8 and mode._player.opened == 1
+        mode.act("previous")
+        await pictures_of(mode, 0.3)
+        assert mode._player.position < 0.5 and mode._player.opened == 2
+        await mode.close()
+
+    run(watch())
+
+
+def test_a_video_of_the_list_that_is_not_there_is_passed_over(colours, monkeypatch):
+    youtube = YouTube(monkeypatch, colours, not_there={"blue": "blue: Video unavailable. This video is not available"})
+    mode = drawn(LIST)
+    seen = run(shown(mode, 1.7))
+    assert [colour for _, colour in seen] == ["green", "red"] and youtube.videos == ["green", "blue", "red"]
+    assert 0.7 < seen[1][0] - seen[0][0] < 1.6 and mode.status.endswith(" · video 1 of 3")
+    run(mode.close())
+    for said in ("abc: Private video. Sign in if you've been granted access to this video",
+                 "abc: This video has been removed by the uploader", "abc: This video is no longer available",
+                 "abc: Sign in to confirm your age. This video may be inappropriate for some users.",
+                 "abc: Join this channel to get access to members-only content like this video",
+                 "abc: Premieres in 3 hours", "abc: This live event will begin in 2 days.",
+                 "abc: Video unavailable. The uploader has not made this video available in your country"):
+        assert video.GONE.search(said), said
+    for said in (video.BOT, video.ytdlp.NEEDS_RUNTIME, "abc: Requested format is not available. Use --list-formats",
+                 "Unable to download API page: <urlopen error [Errno 11001] getaddrinfo failed>", "timed out"):
+        assert not video.GONE.search(said), said             # YouTube not answering, or not us: the video may be there
+
+
+def test_youtube_refusing_this_pc_does_not_use_a_playlist_up(colours, monkeypatch):
+    youtube = YouTube(monkeypatch, colours, not_there={"blue": video.BOT})
+    mode = drawn(LIST)
+    seen = run(shown(mode, 2.0))
+    assert [colour for _, colour in seen] == ["green"] and youtube.videos == ["green", "blue"]
+    assert mode._list.number() == (3, 3) and mode.status == f"Cannot play it: {video.BOT}"       # the same one is next
+    run(mode.close())
+
+
+def test_a_video_of_the_list_whose_stream_will_not_open_is_passed_over_at_the_third_try(colours, tmp_path, monkeypatch):
+    monkeypatch.setattr(video, "RETRY", 0.05)
+    broken = tmp_path / "broken.mp4"
+    broken.write_bytes(b"no video" * 200)
+    youtube = YouTube(monkeypatch, {**colours, "blue": broken})
+    mode = drawn(LIST)
+    seen = run(shown(mode, 2.0))
+    assert [colour for _, colour in seen if colour != "none"] == ["green", "red"]
+    assert youtube.videos == ["green", "blue", "blue", "blue", "red"] and mode.status.endswith(" · video 1 of 3")
+    run(mode.close())
+
+
+def test_a_playlist_goes_on_with_the_video_it_was_at_and_where_in_it(colours, monkeypatch):
+    monkeypatch.setattr(video, "PLACE_LEAST", 0.5)           # (its videos are a second long)
+    monkeypatch.setattr(video, "PLACE_EDGE", 0.2)
+    YouTube(monkeypatch, colours)
+
+    async def watch():
+        first = drawn(LIST)
+        seen = await shown(first, 5.0, until=lambda: first._list.number() == (3, 3) and 0.3 < first._player.position < 0.7)
+        assert [colour for _, colour in seen] == ["green", "blue"]
+        left = first._player.position
+        await first.close()                                  # in the second video it played, a part of it seen
+        at, length, _, which = kept_places()[LIST]
+        assert which == "blue" and left - 0.06 <= at <= left + 0.16 and 0.9 < length < 1.2
+
+        again = drawn(LIST)                                  # that video, there
+        seen = await shown(again, 0.3)
+        assert [colour for _, colour in seen] == ["blue"] and left - 0.1 <= again._player.position <= left + 0.45
+        assert again._list.number() == (3, 3) and again._player.opened == 1
+        seen = await shown(again, 5.0, until=lambda: again._list.number() == (1, 3) and again._player.position < 0.2
+                           and again._sent[0].id == "red" and again._player.latest()[0] > again._sent[1])
+        await again.close()                                  # at the beginning of the one after it: that one, from there
+        assert kept_places()[LIST][0] == 0.0 and kept_places()[LIST][3] == "red"
+
+        last = drawn(LIST)                                   # sent to a video and closed before it showed a picture: that
+        await shown(last, 5.0, until=lambda: last._player.position > 0.3)       # one, and not at the last one's place
+        last._sent = (video.Entry("green", video.WATCH + "green"), last._player.latest()[0])
+        await last.close()
+        assert kept_places()[LIST][0] == 0.0 and kept_places()[LIST][3] == "green"
+
+    run(watch())
+
+
+def test_a_list_that_will_not_come_leaves_the_one_video_playing(colours, monkeypatch):
+    youtube = YouTube(monkeypatch, colours)
+    youtube.down = True
+
+    async def watch():
+        mode = drawn(LIST)
+        seen = await shown(mode, 8.0, presses=[(0.4, "next")], until=lambda: mode._player.opened >= 2 and mode._player.position > 0.3)
+        assert [colour for _, colour in seen] == ["green"] and youtube.lists == [LIST]      # again at its end, and Next is nothing
+        assert mode.status.startswith("The green one · 0:0") and mode.status.endswith(" of 0:01")
+        monkeypatch.setattr(video, "LIST_RETRY", 0.0)        # ... until it does come: asked for again when the video is
+        youtube.down = False
+        seen = await shown(mode, 8.0, until=lambda: mode._list.number() == (3, 3) and mode._player.position > 0.2)
+        assert seen[-1][1] == "blue" and len(youtube.lists) >= 2
+        await mode.close()
+
+        youtube.down = True                                  # the playlist alone, and no list: nothing to play
+        alone = drawn(ALONE)
+        assert await shown(alone, 8.0, until=lambda: alone.status.startswith("Cannot")) == []
+        assert alone.status == "Cannot play it: no connection"
+        await alone.close()
+
+    run(watch())
+
+
+def test_a_playlists_next_video_is_asked_for_before_this_one_ends(colours, monkeypatch):
+    """Or the last picture stands for as long as YouTube takes to say where the next video is."""
+    youtube = YouTube(monkeypatch, colours, slow=1.0, ahead=video.AHEAD)
+    mode = drawn(LIST)
+    seen = run(shown(mode, 10.0, to="red"))
+    assert [colour for _, colour in seen] == ["green", "blue", "red"]
+    assert seen[1][0] - seen[0][0] < 1.6 and seen[2][0] - seen[1][0] < 1.6       # a second each, and not YouTube's second more
+    assert youtube.videos[:3] == ["green", "blue", "red"] and youtube.videos.count("blue") == youtube.videos.count("red") == 1
+    run(mode.close())
+
+    # Next while that asking is on its way: it is waited for, and the video is not asked for a second time
+    youtube = YouTube(monkeypatch, colours, slow=1.0, ahead=video.AHEAD)
+    mode = drawn(LIST + "&index=2")
+    seen = run(shown(mode, 10.0, presses=[(1.5, "next")], to="blue"))
+    assert [colour for _, colour in seen] == ["green", "blue"] and youtube.videos.count("blue") == 1
+    run(mode.close())
+
+    # one that is not there is not asked for again at its turn, and the one after it plays
+    youtube = YouTube(monkeypatch, colours, ahead=video.AHEAD,
+                      not_there={"blue": "blue: Video unavailable. This video is not available"})
+    mode = drawn(LIST + "&index=3")
+    seen = run(shown(mode, 10.0, to="red"))
+    assert [colour for _, colour in seen] == ["green", "red"] and youtube.videos.count("blue") == 1
+    run(mode.close())
+
+    # one YouTube would not say anything of is asked for again
+    youtube = YouTube(monkeypatch, colours, ahead=video.AHEAD, not_there={"blue": video.BOT})
+    mode = drawn(LIST + "&index=4")
+    seen = run(shown(mode, 10.0, until=lambda: mode.status.startswith("Cannot")))
+    assert [colour for _, colour in seen] == ["green"] and youtube.videos == ["green", "blue", "blue"]
+    assert mode.status == f"Cannot play it: {video.BOT}"
+    run(mode.close())
