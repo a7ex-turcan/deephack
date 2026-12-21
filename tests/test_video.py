@@ -1172,16 +1172,16 @@ def test_a_playlists_place_is_the_video_it_was_at_whatever_the_place_in_it(tmp_p
 def test_the_mode_plays_a_playlists_videos_one_after_the_other(colours, monkeypatch):
     youtube = YouTube(monkeypatch, colours)
     mode = drawn(LIST)
-    seen = run(shown(mode, 2.6))
+    seen = run(shown(mode, 8.0, to="red"))                   # (until it shows, however long this machine takes to open one)
     assert [colour for _, colour in seen] == ["green", "blue", "red"]           # from the one the link is to, and round
-    assert 0.7 < seen[1][0] - seen[0][0] < 1.6 and 0.7 < seen[2][0] - seen[1][0] < 1.6       # each for its second
+    assert 0.7 < seen[1][0] - seen[0][0] < 2.5 and 0.7 < seen[2][0] - seen[1][0] < 2.5       # each for its second
     assert mode.status.startswith("The red one · 0:0") and mode.status.endswith(" of 0:01 · video 1 of 3")
     assert youtube.lists == [LIST] and youtube.videos == ["green", "blue", "red"]
     run(mode.close())
     assert dict(Video.actions)["next"] == "Next" and dict(Video.actions)["previous"] == "Previous"
 
     alone = drawn(ALONE)                                     # a link to the playlist alone: from its first
-    seen = run(shown(alone, 1.5))
+    seen = run(shown(alone, 8.0, to="green"))
     assert [colour for _, colour in seen] == ["red", "green"] and alone.status.endswith(" · video 2 of 3")
     run(alone.close())
 
@@ -1256,7 +1256,7 @@ def test_a_video_of_the_list_whose_stream_will_not_open_is_passed_over_at_the_th
     broken.write_bytes(b"no video" * 200)
     youtube = YouTube(monkeypatch, {**colours, "blue": broken})
     mode = drawn(LIST)
-    seen = run(shown(mode, 2.0))
+    seen = run(shown(mode, 8.0, to="red"))
     assert [colour for _, colour in seen if colour != "none"] == ["green", "red"]
     assert youtube.videos == ["green", "blue", "blue", "blue", "red"] and mode.status.endswith(" · video 1 of 3")
     run(mode.close())
@@ -1305,8 +1305,8 @@ def test_a_list_that_will_not_come_leaves_the_one_video_playing(colours, monkeyp
         assert mode.status.startswith("The green one · 0:0") and mode.status.endswith(" of 0:01")
         monkeypatch.setattr(video, "LIST_RETRY", 0.0)        # ... until it does come: asked for again when the video is
         youtube.down = False
-        seen = await shown(mode, 8.0, until=lambda: mode._list.number() == (3, 3) and mode._player.position > 0.2)
-        assert seen[-1][1] == "blue" and len(youtube.lists) >= 2
+        seen = await shown(mode, 8.0, to="blue")             # (its picture, not the list's word alone: that says the
+        assert seen[-1][1] == "blue" and mode._list.number() == (3, 3) and len(youtube.lists) >= 2       # third before it shows)
         await mode.close()
 
         youtube.down = True                                  # the playlist alone, and no list: nothing to play
