@@ -32,6 +32,8 @@ def no_fetched_yt_dlp(monkeypatch, tmp_path_factory):
     monkeypatch.setattr(ytdlp, "_needed", {})
     monkeypatch.setattr(ytdlp, "_in_a_row", 0)
     monkeypatch.setattr(ytdlp, "_runtime_until", 0.0)
+    # ... and no stream is asked whether it may be read: a test's addresses are nowhere on the net.
+    monkeypatch.setattr(ytdlp, "refused_to_read", lambda info: False)
 
 
 @pytest.fixture(autouse=True)

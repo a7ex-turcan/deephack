@@ -60,6 +60,17 @@ Firefox's, the video that was refused came, with yt-dlp 2026.12.12 and Node 22 t
 JavaScript (without a runtime: pictures of the video, no stream). yt-dlp reads the cookies itself, and
 they go to YouTube alone. Chrome keeps its cookies from other programs on Windows; Firefox does not.
 
+**The check for bots that says nothing** (21 Dec 2026). A week later, from the same PC (an office's
+address on the net), YouTube answered a question without a login as if nothing were wrong, without a
+runtime (1.2 s) and with one (3.0 s), and the stream it handed out answered 403: at once, after the
+wait yt-dlp names, and 10 and 30 s after that. Asked with Firefox's login the same video's stream was
+there after that wait (5.8 s). Nothing in the answer tells the two apart, so a playlist went from video
+to video, each failing three times. With "Sign in with your browser" on, `extract()` now asks a stream
+that came without the login for its first byte (`refused_to_read`, 0.2 s that day), and at 403 does what
+it does when YouTube says "not a bot": once more with the login, and that way first for an hour. yt-dlp
+2026.12.12 it was, the newest there is. With the switch off nothing is asked and the video will not
+open, which the Video mode says in words of its own (video.REFUSED).
+
 Whose certificates yt-dlp trusts: the Windows stores', as before certifi came with deephack (deephack/net.py).
 With certifi installed yt-dlp would trust its list alone, and stop working behind an antivirus or a proxy
 that reads HTTPS with a root of its own. `QUIET` says no to that, and is said with every question to yt-dlp.
@@ -76,6 +87,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -102,6 +114,7 @@ IN_A_ROW = 3                                     # links that needed it one afte
 MOST_WAIT = 60.0                                 # seconds waited for a stream that is not to be read yet (wait_until_ready())
 LOGIN_FIRST = HOUR                               # seconds YouTube is asked with the browser's login first, once it has
                                                  # taken this PC for a bot (extract())
+READ_WITHIN = 10.0                               # seconds a stream may take to say whether it may be read (refused_to_read())
 # Browsers whose cookies yt-dlp reads: (yt-dlp's name, the name, how Windows' ProgId for a link begins when it is the default)
 BROWSERS = (("firefox", "Firefox", "FirefoxURL"), ("edge", "Edge", "MSEdgeHTM"), ("chrome", "Chrome", "ChromeHTML"),
             ("brave", "Brave", "BraveHTML"), ("opera", "Opera", "Opera"), ("vivaldi", "Vivaldi", "VivaldiHTM"))
@@ -209,7 +222,9 @@ def extract(link: str, process: bool = True, **more) -> dict:
     When YouTube takes this PC for a bot and "Sign in with your browser" is on (`login`), the link is
     asked for once more with the YouTube login of the PC's default browser (yt-dlp reads its cookies),
     and every YouTube link is asked so first for the next hour (`LOGIN_FIRST`): YouTube refuses all of
-    them without for hours. After that the way without a login is tried again. Signed in, YouTube hands
+    them without for hours. It refuses in two ways: it says so, or it answers and hands out a stream
+    that may not be read (`refused_to_read`: with the login on, a stream that came without it is asked
+    for its first byte). After that hour the way without a login is tried again. Signed in, YouTube hands
     out its videos only through the player programs that need its JavaScript run: no runtime, no video."""
     global _login_until
     yt_dlp, now = module(), time.monotonic()
@@ -248,12 +263,35 @@ def extract(link: str, process: bool = True, **more) -> dict:
     if browser is not None and now < _login_until:
         return signed_in(browser[0])
     try:
-        return unsigned()
+        info = unsigned()
     except Exception as error:                               # noqa: BLE001
         if browser is None or not refused_as_bot(error):
             raise
+    else:
+        if browser is None or not refused_to_read(info):
+            return info
     _login_until = now + LOGIN_FIRST
     return signed_in(browser[0])
+
+
+def refused_to_read(info: dict) -> bool:
+    """YouTube handed this stream out and will not let it be read: asked for its first byte, once it is
+    due (`wait_until_ready`), its address answers 403. False for an answer with no stream in it (a list,
+    a question that was not to pick one), and when the asking itself goes wrong: whoever opens the
+    stream finds that out."""
+    part = next((part for part in info.get("requested_formats") or [info]
+                 if str(part.get("url") or "").startswith(("http://", "https://"))), None)
+    if part is None:
+        return False
+    wait_until_ready(info)
+    headers = {**(part.get("http_headers") or info.get("http_headers") or {}), "Range": "bytes=0-0"}
+    try:
+        with net.urlopen(urllib.request.Request(part["url"], headers=headers), timeout=READ_WITHIN):
+            return False
+    except urllib.error.HTTPError as error:
+        return error.code == 403
+    except (OSError, ValueError):
+        return False
 
 
 def wait_until_ready(info: dict, sleep=None) -> float:

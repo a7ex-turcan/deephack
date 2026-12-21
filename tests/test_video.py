@@ -273,6 +273,38 @@ def test_a_video_youtube_stops_giving_is_asked_for_less_often_and_the_cooler_say
     assert video.brief(RuntimeError("ERROR: [youtube] abc: Video unavailable")) == "abc: Video unavailable"
 
 
+def test_a_stream_youtube_will_not_let_this_pc_read_is_said_in_plain_words(monkeypatch):
+    """As on 21 Dec 2026: YouTube handed out streams that answered 403, and the window said "[Errno
+    858797304] Server returned 403 Forbidden (access denied): 'https://rr2---sn-…" of every video."""
+    monkeypatch.setattr(video, "RETRY", 0.05)
+    forbidden = ("[Errno 858797304] Server returned 403 Forbidden (access denied): "
+                 "'https://rr2---sn-abc.googlevideo.com/videoplayback?expire=1797&ei=x&ip=192.0.2.1'")
+    assert video.brief(OSError(forbidden)) == video.REFUSED
+    elsewhere = "[Errno 858797304] Server returned 403 Forbidden (access denied): 'https://example.com/film.mp4'"
+    assert video.brief(OSError(elsewhere)) == elsewhere            # another site's 403 is its own, as it was
+
+    def resolve(source, lines=720, sound=False):                   # (an address nobody is at: what opening it says)
+        raise OSError(forbidden)
+
+    monkeypatch.setattr(video, "resolve", resolve)
+
+    async def watch(login: bool):
+        monkeypatch.setattr(video.ytdlp, "login", lambda: login)
+        mode = drawn("https://www.youtube.com/watch?v=abc")
+        start = time.monotonic()
+        while time.monotonic() - start < 2.0 and not (mode._player and mode._player.failures >= video.SAID_AFTER):
+            await mode.frame()
+            await asyncio.sleep(mode.tick)
+        await mode.frame()
+        said = mode.status, mode.placeholder[1], mode._player.link_failed
+        await mode.close()
+        return said
+
+    refused = f"Cannot play it: {video.REFUSED}"
+    assert run(watch(False)) == (refused, refused + ". Signing in with your browser may help: Settings", False)
+    assert run(watch(True)) == (refused, refused + ". Is your browser signed in to YouTube?", False)
+
+
 def test_a_links_address_is_not_asked_for_at_every_opening(clip, monkeypatch):
     asked, now, how = [], [100.0], [(480, False)]
 

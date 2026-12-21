@@ -5,6 +5,7 @@ import io
 import json
 import sys
 import time
+import urllib.error
 import zipfile
 
 import pytest
@@ -266,6 +267,7 @@ def test_a_search_answered_without_the_channels_is_asked_again(monkeypatch):
 
 # ---------------------------------------------------------------- a JavaScript runtime for YouTube (issue #52)
 REAL_SAYS, REAL_HAS = ytdlp._says, ytdlp.has_runtime        # (conftest puts some in their places that run and find nothing)
+REAL_REFUSED = ytdlp.refused_to_read                         # (... and one that asks no stream)
 DENO_SAYS = "deno {} (stable, release, x86_64-pc-windows-msvc)\nv8 15.0.245.2-rusty\ntypescript 6.0.3\n"
 
 
@@ -565,6 +567,86 @@ def test_when_youtube_takes_this_pc_for_a_bot_it_is_asked_with_the_browsers_logi
     now[0] += ytdlp.LOGIN_FIRST + 1
     with pytest.raises(RuntimeError, match="not a bot"):
         ytdlp.extract(E)
+
+
+def test_a_stream_youtube_hands_out_and_will_not_let_be_read_is_asked_for_with_the_login_too(own, monkeypatch):
+    """As on 21 Dec 2026: YouTube answered this PC's questions without a login and every stream it handed
+    out answered 403; with the browser's login the same video played. A playlist went from video to video."""
+    now = [5000.0]
+    monkeypatch.setattr(ytdlp.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(ytdlp, "_login_until", 0.0)
+    monkeypatch.setattr(ytdlp, "has_runtime", lambda: True)
+    monkeypatch.setattr(ytdlp, "default_browser", lambda: ("firefox", "Firefox"))
+    yt = YouTube()
+    monkeypatch.setattr(ytdlp, "module", lambda: yt)
+    refuses, checked = [True], []
+    monkeypatch.setattr(ytdlp, "refused_to_read", lambda info: checked.append(info["url"]) or refuses[0])
+
+    def questions() -> list[tuple]:
+        said = [(link[-3:], runtime, options.get("cookiesfrombrowser")) for link, runtime, options, _ in yt.asked]
+        del yt.asked[:]
+        return said
+
+    # switched off: the stream is handed on as it came, and not asked (what opens it says what is wrong)
+    assert ytdlp.extract(A, format="best")["title"] == "A film"
+    assert questions() == [("aaa", False, None)] and not checked
+    # on: a stream that came without the login is asked, and one that may not be read is asked for with it
+    monkeypatch.setattr(ytdlp, "login", lambda: True)
+    assert ytdlp.extract(A, format="best")["title"] == "A film"
+    assert questions() == [("aaa", False, None), ("aaa", True, ("firefox",))] and checked == ["https://stream/picture"]
+    assert ytdlp.extract(B) and questions() == [("bbb", True, ("firefox",))]      # ... and that way first for an hour:
+    assert len(checked) == 1                                              # (what came with the login is not asked)
+    assert ytdlp.extract("https://vimeo.com/123") and questions() == [("123", False, None)]     # another site's is its own
+    assert len(checked) == 1
+    now[0] += ytdlp.LOGIN_FIRST + 1
+    refuses[0] = False                                                    # YouTube has let this PC go
+    assert ytdlp.extract(B) and questions() == [("bbb", False, None)] and len(checked) == 2
+    assert ytdlp.extract(C) and questions() == [("ccc", False, None)] and len(checked) == 3
+    refuses[0] = True
+    monkeypatch.setattr(ytdlp, "has_runtime", lambda: False)             # signed in, YouTube's videos need the runtime
+    with pytest.raises(RuntimeError, match="needs deno or Node"):
+        ytdlp.extract(D)
+
+
+def test_a_stream_may_not_be_read_when_its_address_answers_403(own, monkeypatch):
+    asked, answers, waited = [], [], []
+
+    class Answer:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            pass
+
+    def urlopen(request, timeout):
+        asked.append((request.full_url, dict(request.header_items()), timeout))
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return Answer()
+
+    def refused(code: int) -> urllib.error.HTTPError:
+        return urllib.error.HTTPError("https://stream", code, "said so", {}, None)
+
+    monkeypatch.setattr(ytdlp.net, "urlopen", urlopen)
+    monkeypatch.setattr(ytdlp, "wait_until_ready", lambda info: waited.append(len(asked)) or 0.0)
+    one = {"url": "https://stream/picture", "http_headers": {"User-Agent": "a browser"}}
+    answers[:] = [refused(403), Answer(), refused(404), OSError("no net")]
+    assert [REAL_REFUSED(one) for _ in range(4)] == [True, False, False, False]       # 403 alone is YouTube refusing
+    assert asked[0] == ("https://stream/picture", {"User-agent": "a browser", "Range": "bytes=0-0"}, ytdlp.READ_WITHIN)
+    assert waited == [0, 1, 2, 3]                                         # (asked once it is due, not before)
+    # picture and sound apart: the first of them that is on the net, asked as that one is to be
+    del asked[:]
+    answers[:] = [refused(403)]
+    apart = {"http_headers": {"User-Agent": "the video's"}, "requested_formats": [
+        {"url": "https://stream/picture", "http_headers": {"User-Agent": "the picture's"}}, {"url": "https://stream/sound"}]}
+    assert REAL_REFUSED(apart) and [(url, headers["User-agent"]) for url, headers, _ in asked] == [("https://stream/picture", "the picture's")]
+    # nothing to ask: a list, a question that picked no stream, a file
+    del asked[:]
+    for nothing in ({"entries": [{"url": "https://www.youtube.com/watch?v=aaa"}], "title": "A list"}, {"formats": [one]}, {},
+                    {"url": "C:/Videos/film.mp4"}):
+        assert REAL_REFUSED(nothing) is False
+    assert not asked
 
 
 def test_the_default_browser_is_the_one_windows_opens_links_with(monkeypatch):

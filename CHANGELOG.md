@@ -11,6 +11,7 @@ Settings; a newer one is offered there when the cooler has an older one.
 ## Unreleased
 
 - **Video: YouTube playlists.** A link to a playlist plays its videos one after the other, from the one the link is to, and round again. **Previous** and **Next** are new buttons (and keys), and the window says which video of how many is on. After a restart it goes on with the video it was at. *A link to a playlist* on the mode's page plays the one video over and over, as before.
+- **YouTube refusing a PC without saying so.** YouTube now and then hands a PC it takes for a bot a video that will not open ("403 Forbidden"), where it used to say that it wants a sign-in. With *Sign in with your browser* on, such a video is now asked for with the browser's login as well, and plays. With it off, the window says what is wrong and that signing in may help.
 
 ## 0.28.0 (2026-12-15)
 

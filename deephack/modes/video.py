@@ -128,6 +128,7 @@ RETRY_MOST = 120.0          # ... twice as long after every failure in a row, up
                             # (YouTube's "not a bot" check) is not asked every few seconds for hours
 SAID_AFTER = 2              # failures in a row after which the cooler says so, in place of the last picture standing
 BOT = "YouTube takes this PC for a bot and wants it to sign in"
+REFUSED = "YouTube will not let this PC read the video (403)"
 # Where a video was, kept for the next time it is played (Places)
 PLACES_NAME = "video-places.json"
 PLACE_EVERY = 20.0          # seconds between two notes of where the video is, while it plays: what a crash can lose
@@ -708,6 +709,8 @@ def brief(error: Exception) -> str:
     text = str(error).strip() or type(error).__name__
     if "not a bot" in text:                      # "Sign in to confirm you're not a bot. This helps protect ..."
         return BOT
+    if "403 Forbidden" in text and "googlevideo.com" in text:        # (what opening a stream of YouTube's says then,
+        return REFUSED                                               # with the stream's address after it)
     for start in ("ERROR: ", "[youtube] "):
         text = text.removeprefix(start)
     return text.splitlines()[0][:140]
@@ -1298,6 +1301,8 @@ class Video(Mode):
         if player.state == "failed" and (frame is None or seq == self._shown):
             if player.error == BOT:
                 hint = ". Is your browser signed in to YouTube?" if ytdlp.login() else ". Settings can sign in with your browser"
+            elif player.error == REFUSED:        # (with the login on it was asked for with it, and refused all the same)
+                hint = ". Is your browser signed in to YouTube?" if ytdlp.login() else ". Signing in with your browser may help: Settings"
             elif player.link_failed and player.error != ytdlp.NEEDS_RUNTIME:
                 hint = ". If links have stopped working: Settings, YouTube links, Update now"
             else:
