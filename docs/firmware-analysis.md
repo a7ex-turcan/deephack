@@ -927,6 +927,80 @@ seconds later. The first time, by hand, it was one second.
 
 Not known: what held the PC up for two seconds in the middle of a frame.
 
+#### Silent again, with version 17
+
+**What was seen** (23 Dec 2026). The cooler, with patch 17, had played a playlist since the PC was
+started the morning before, and stood on one frame, with deephack running.
+
+- Windows: the device there and "OK", arrived when the PC was started, never removed since. No sleep
+  and no change of devices in its logs.
+- From a script, while the app went on trying: the cooler could be opened between two of the app's tries
+  and did not answer `20` within 1.5 s, six times of six.
+- With the app stopped, three seconds later, a script sent this, in this order:
+
+```
+status of the device, and of endpoints 01, 81, 02, 82:   "Pipe error", each within a millisecond
+listening on 81 for 300 ms, nothing asked:               "Pipe error" at 310 ms
+listening on 82 for 300 ms, nothing asked:               nothing
+0A on endpoint 2 (the time):                             taken and answered, under a millisecond
+20 on endpoint 1 (which patch):                          answered at once: refused, version 17
+```
+
+- The same script once more, a few minutes later: the status `0000` five times, in 2 to 3 ms each;
+  nothing heard on either endpoint; both commands answered. That is a cooler that is well.
+- Nobody was asked for an administrator's rights, and Windows did not start the device anew as it does
+  for `pnputil` (see "Getting it back" above).
+
+**What the cooler still knew**, read with `21` before anything was drawn again:
+
+```
+phase 0 (idle) | size 29697, received 29697 | given up 0 | frames shown 10 820 998
+tick at start 452 195 121 | last light command 452 195 079 | last light step 452 198 078
+tick now 508 068 521
+```
+
+So the last frame came in whole and was shown, the patch was idle, and nothing had been given up: this
+is not the way of issue #83. No command after that frame reached the patch. The lights got their last
+colours 42 ms before the frame began and went back to the cooler's own picking three seconds after
+them, which is what they do when nothing more is said (`LIGHT_KEEP`). By the cooler's count of
+milliseconds the frame began 55 873 400 ms before it was read: **at 19:17:55 the evening before, fifteen
+and a half hours earlier**, with the cooler 125 hours into its run. Windows' logs have nothing at that
+time. By Winlogon's log the PC was locked, or its screen saver on, from 18:28 to 19:27 that evening: it
+looks as if nobody was at it.
+
+**Not known:**
+
+- What happened at 19:17:55. The PC did not sleep, no device came or went, and nobody seems to have
+  touched it.
+- Whether it was the write of the command or the read of its answer that ran out: the script timed the
+  two as one. The app's log now names the call (below).
+- Which of the questions brought the cooler back, or whether none did and Windows reset the port by
+  itself after one of them failed. A status question refused within a millisecond, where the same cooler
+  answers in two or three when it is well, was hardly refused by the firmware's own handler.
+
+**What the app does now.** `Mystique.rouse()` sends what that script sent, in its order, and says what
+each of it said; if `20` is still not answered, it resets the two pipes of endpoint 1 and asks once more.
+The engine calls it when the cooler was opened and did not answer its first command: at each of the
+first three tries in a row, and once a minute after that (`ROUSE_FIRST`, `ROUSE_EVERY`), since it takes a
+second or two of the engine's time. A cooler that answers is opened at the next step. One that does not
+is "silent" as before, and the window's button has Windows start it anew.
+
+And there is a log, since this was the third screen that stood still with nothing written down:
+`device.log` in the settings folder (`deephack/log.py`). It has when the cooler was opened and with which
+patch; when it was let go of, doing what, what USB said, the calls that led there (so a write is told from
+a read), how many pictures had been drawn and when the last one went out; what each question of
+`rouse()` said; what the cooler knows of its last frame once it answers again, read before anything is
+drawn over it (`firmware.last_frame`: how long ago it began and at what time that was, how much of it
+had come, what the patch was doing); and Windows being asked to start the cooler anew. What repeats is
+written once and counted. No serial number and no address on the net is written there. The next time
+will say which question it is.
+
+On the cooler, once it was well again (23 Dec 2026): `rouse()` took 0.64 s and said the status `0000`
+five times in 2 to 3 ms each, nothing heard on either endpoint in 312 ms, and both commands answered;
+the app, started after it, wrote "deephack 0.29.0 started" and "the cooler was opened: firmware 2.70,
+patch 17" and played its video. Waking a cooler that is in that state has not been seen since: there
+is no way known to put one there.
+
 #### On the cooler
 
 Flashed on 19 Nov 2026 with `python tools/fw/flash.py patched --i-accept-the-risk`, to the one cooler,

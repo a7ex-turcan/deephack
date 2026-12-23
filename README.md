@@ -170,6 +170,11 @@ How it is done is at the head of [`deephack/update.py`](deephack/update.py).
   `%APPDATA%\deephack\config.json`. (`gif_slot_index` there is the one animation deephack stored until
   0.19.2. It is not used any more and stays on the cooler until you remove it. Remove the one with the
   highest index first: the ones after it move down by one.)
+- **A cooler that stops answering.** Twice the cooler here stood on one picture, on USB and answering
+  nothing. deephack tries to wake it by itself; when that does not help the window says so, and its button
+  has Windows start the cooler again (Windows asks for an administrator's rights). What happened to the
+  cooler is written down in `%APPDATA%\deephack\device.log`: when it was opened, when it stopped answering
+  and what was tried. If yours does this, that file is what to put in an issue.
 - Only the MYSTIQUE (USB `3633:0009`, 480x640 portrait) is supported. The MYSTIQUE PLUS appears to share
   much of the protocol but is untested.
 

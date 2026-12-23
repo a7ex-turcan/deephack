@@ -647,6 +647,7 @@ def test_a_cooler_that_answers_nothing_is_not_called_missing(window):
     window._on_state(quiet)
     assert window._device_title.text() == "Cooler does not answer" and window._device_sub.text() == "It needs a restart"
     assert window._banner.isVisible() and "Windows" in window._banner_text.text() and "restart of the PC" in window._banner_text.text()
+    assert "trying to wake it" in window._banner_text.text() and "device.log" in window._banner_text.text()
     assert window._banner_button.text() == "Restart the cooler" and window._banner_button.isEnabled()
     window._banner_button.click()
     assert window.asked[-1] == ("restart_device",)

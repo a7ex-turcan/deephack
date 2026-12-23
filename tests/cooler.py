@@ -26,6 +26,9 @@ HEAP, HEAP_END, STAGING = 0x8000_0000, 0x8080_0000, 0x200000
 FREE_FOR_UPLOAD, BUFFERS_TAKE = 2_514_000, 393_276
 UPLOAD_WAIT = 0x2000_0C2C               # counts while the firmware waits for a header: 0 at other times
 BUFFERS = 0x2000_F004                   # the patch's three buffers
+STATE, TICKS = 0x2000_F000, 0x2000_71DC     # the patch's RAM (+16 size, +20 received, +32 tick at start, +36 frames
+                                            # shown), and the firmware's milliseconds since the cooler started
+STARTED = 3600.0                        # seconds the cooler had been running when the test began
 WAIT_BEGINS = 2                         # the wait begins a moment after 0F: this many looks at it see 0 first
 GIVEN_UP = 2.0                          # seconds after "go ahead" at which the patch gives a frame up
 LATE_DROPPED = 17                       # the version of the patch that throws away what comes of the frame after that
@@ -66,6 +69,10 @@ class CoolerModel:
         self._drawing: dict | None = None       # a frame that is coming in
         self.now = 0.0                          # seconds on the cooler's clock; a test moves it (and the driver's waits)
         self.shut = False                       # endpoint 1 takes nothing any more (see _gives_up)
+        self._last_frame = [0, 0, 0.0]          # size, bytes received and when it began, of the frame drawn last
+        self.deaf = False                       # as a cooler with patch 17 was found on 23 Dec 2026: see `_hears`
+        self._heard: set = set()
+        self.resets: list[int] = []             # pipes the host has reset (clear_halt)
         self.late = 0                           # bytes of a frame that came after it was given up, and were dropped
         self._animated = False                  # an animation has been on the image screen since it was entered
         self.stuck = False                      # ... and a frame was drawn after: no further frame is taken (patch 1)
@@ -115,10 +122,33 @@ class CoolerModel:
             return None
         return self.bcdDevice
 
+    # ---- a cooler that is on USB and answers nothing, the second kind (docs/firmware-analysis.md, "Silent again")
+    def _hears(self, what) -> None:
+        """Seen once, on a cooler with patch 17 that had stood on one frame for fifteen hours: a command on
+        endpoint 1 got no answer, the status questions were refused at once, listening on endpoint 1 ended
+        in an error and on endpoint 2 in nothing, and after those the cooler answered as ever. Which of them
+        it was is not known, so here it takes all three kinds to end it."""
+        self._heard.add(what)
+        if self._heard >= {"status", 0x81, 0x82}:
+            self.deaf, self._heard = False, set()
+
+    def ctrl_transfer(self, request_type, request, value=0, index=0, length=None, timeout=None):
+        if self.deaf:
+            self._hears("status")
+            raise usb.core.USBError("Pipe error", errno=32)
+        if request != 0x00 or request_type not in (0x80, 0x82):
+            self._violate(f"a control request the driver has no business sending: {request_type:#04x} {request:#04x}")
+        return bytes(2)                         # GET_STATUS: nothing halted
+
+    def clear_halt(self, ep: int) -> None:
+        self.resets.append(ep)
+
     # ---- the pyusb surface the driver uses
     def write(self, ep: int, data, timeout=None) -> int:
         if self.off_bus:
             raise usb.core.USBError("the cooler is restarting")
+        if ep == 1 and self.deaf:
+            raise usb.core.USBTimeoutError("endpoint 1 answers nothing")
         data = bytes(data)
         more = b""
         if len(data) == 64 and data[:3] == bytes([0xAA, 0x2E, device.CMD_LIGHT]):
@@ -152,6 +182,10 @@ class CoolerModel:
         return len(data)
 
     def read(self, ep: int, size: int, timeout=None):
+        if self.deaf:
+            self._hears(ep)
+            if ep == 0x81:
+                raise usb.core.USBError("Pipe error", errno=32)
         queue = self._replies.get(ep)
         if not queue:
             raise usb.core.USBTimeoutError("no reply waiting")
@@ -173,6 +207,9 @@ class CoolerModel:
         words[HEAP + 8 + first + free] = (HEAP_END - (HEAP + 8 + first + free) - 4) << 1 | 1
         for i in range(3):
             words[BUFFERS + 4 * i] = 0x802BAB64 + 0x20014 * i if self.buffers else 0
+        size, received, began = self._last_frame
+        words.update({STATE + 16: size, STATE + 20: received, STATE + 32: round((STARTED + began) * 1000),
+                      STATE + 36: self.draws + self.parts, TICKS: round((STARTED + self.now) * 1000)})
         up = self._upload
         if up is not None and up["stage"] == "header" and not up["files"]:
             up["looks"] = up.get("looks", 0) + (address == UPLOAD_WAIT)
@@ -274,6 +311,7 @@ class CoolerModel:
                 status = device.DIRECT_NO_PAGE      # a part goes on a page that was drawn, and only while that is on show
             else:
                 self._drawing = {"size": size, "sum": total, "data": b"", "box": box, "since": self.now}
+                self._last_frame = [size, 0, self.now]
                 status = device.DIRECT_GO
             reply = bytes([status, int(self.direct) if int(self.direct) > 1 else 0])    # the first patch: no version
         elif cmd not in NO_EFFECT and cmd not in (device.CMD_FACTORY_RESET, device.CMD_DELETE_ALL):
@@ -302,6 +340,7 @@ class CoolerModel:
         frame = self._drawing
         self.buffers = True
         frame["data"] += data
+        self._last_frame[1] = len(frame["data"])
         if ep != 1 or len(frame["data"]) > frame["size"]:
             self._violate("a drawn frame's data on the wrong endpoint, or more of it than announced")
         if len(frame["data"]) < frame["size"]:

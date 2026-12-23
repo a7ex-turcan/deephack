@@ -82,6 +82,8 @@ DIRECT_WAIT = 2.0           # seconds after its "go ahead" at which the patch gi
                             # (TIMEOUT_MS in tools/fw/patch.py)
 DIRECT_LATE = 1.0           # ... and a host that gets to sending the frame this long after it asked does not send
                             # it: see draw_jpeg
+ROUSE_LISTEN = 0.3          # seconds each answering endpoint is listened to with nothing asked (Mystique.rouse)
+ROUSE_WITHIN = 0.5          # ... and the most any other step of it waits
 
 TYPE_JPG, TYPE_GIF = 0, 1   # slot type in the show / delete commands
 FILE_JPG, FILE_GIF = 1, 2   # file type in the upload header
@@ -447,6 +449,64 @@ class Mystique:
         if len(r) != 48 or r[0] != 0x55 or sum16(r[:46]) != struct.unpack_from("<H", r, 46)[0]:
             raise RuntimeError(f"unexpected reply to cmd {CMD_LIGHT:#04x}: {r.hex()}")
         return r[3] == DIRECT_GO and r[4] >= LIGHT_VERSION
+
+    def rouse(self) -> tuple[bool, list[str]]:
+        """Try to bring back a cooler that is on USB and answers nothing on endpoint 1, with what was sent to
+        one on 23 Dec 2026 before it answered again (patch 17; docs/firmware-analysis.md, "Silent again").
+        None of it needs an administrator's rights: the status of the device and of its four endpoints is
+        asked for, both answering endpoints are listened to for a moment with nothing asked, the clock is set
+        (endpoint 2), and then the patch's version is asked for on endpoint 1. Which of these it was is not
+        known. That morning the five status questions were refused at once, the listening on endpoint 1
+        ended in an error and that on endpoint 2 in nothing, and the two commands after them were answered
+        as if nothing had been. If the last one is still not answered, the two pipes of endpoint 1 are reset
+        and it is asked once more.
+
+        (answered, what each step said and how long it took): the second is for the log. Raises nothing of
+        USB's. No help for a cooler whose patch is older than 17 and that got the rest of a frame late
+        (issue #83): Windows has to start that one anew (restart_in_windows)."""
+        said: list[str] = []
+        within = round(ROUSE_WITHIN * 1000)
+
+        def step(name: str, what) -> bool:
+            began = time.perf_counter()
+            try:
+                out, fine = what(), True
+            except usb.core.USBTimeoutError:
+                out, fine = "nothing", False
+            except (usb.core.USBError, RuntimeError, ValueError, NotImplementedError) as e:
+                out, fine = f"{type(e).__name__}: {e}", False
+            said.append(f"{name}: {out} ({1000 * (time.perf_counter() - began):.0f} ms)")
+            return fine
+
+        def status(recipient: int, index: int):
+            return lambda: bytes(self.dev.ctrl_transfer(recipient, 0x00, 0, index, 2, within)).hex()
+
+        def heard(ep: int):
+            return lambda: f"{len(self.dev.read(ep, 64, round(ROUSE_LISTEN * 1000)))} bytes nobody asked for"
+
+        def asked(ep: int, packet: bytes):
+            def ask() -> str:
+                self.dev.write(ep, packet, within)
+                answer = bytes(self.dev.read(0x80 | ep, 64, within))
+                if len(answer) != 48 or answer[0] != 0x55:
+                    raise RuntimeError(f"an answer of {len(answer)} bytes, {answer[:4].hex()}")
+                return "answered " + answer[2:5].hex()
+            return ask
+
+        step("status", status(0x80, 0))
+        for ep in (0x01, 0x81, 0x02, 0x82):
+            step(f"status of endpoint {ep:#04x}", status(0x82, ep))
+        step("listening on 0x81", heard(0x81))
+        step("listening on 0x82", heard(0x82))
+        t = time.localtime()
+        clock = struct.pack("<HBBBBB", t.tm_year, t.tm_mon, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec)
+        step("the time, endpoint 2", asked(2, frame(CMD_SET_TIME, clock)))
+        version = frame(CMD_DIRECT, struct.pack("<IH", 0, 0))
+        if step("the patch's version, endpoint 1", asked(1, version)):
+            return True, said
+        for ep in (0x01, 0x81):
+            step(f"pipe {ep:#04x} reset", lambda ep=ep: self.dev.clear_halt(ep))
+        return step("the patch's version once more", asked(1, version)), said
 
     def can_draw(self) -> bool:
         """True when the cooler runs a firmware that draws without storing."""

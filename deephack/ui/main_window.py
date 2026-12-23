@@ -49,10 +49,12 @@ APP_KEYS = (("key_next_mode", "Next mode", "Puts the mode after the one on the c
 
 
 REFUSED = "Windows will not give deephack this key: another program has it, or it is no single key."
-SILENT = ("The cooler is connected and answers nothing, so its screen stands still. It comes back when Windows "
-          "starts it again: the button has Windows do that, and Windows asks for an administrator's rights first. "
-          "A restart of the PC does it too. It can get like this when the PC is held up in the middle of a frame; "
-          "version 17 of the direct drawing firmware puts an end to that.")     # the engine's "silent": issue #83
+SILENT = ("The cooler is connected and answers nothing, so its screen stands still. deephack goes on trying to "
+          "wake it. If that does not help, it comes back when Windows starts it again: the button has Windows do "
+          "that, and Windows asks for an administrator's rights first. A restart of the PC does it too. What "
+          "happened is written down in device.log, in deephack's settings folder.")
+# (the engine's "silent": issue #83, which version 17 of the direct drawing firmware ended, and once more on 23 Dec 2026
+# with that version, by a way that is not known)
 
 
 def _card() -> tuple[QFrame, QVBoxLayout]:

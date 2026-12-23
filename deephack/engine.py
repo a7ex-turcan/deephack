@@ -21,7 +21,7 @@ from PIL import Image
 from PySide6.QtCore import QThread, Signal
 from PySide6.QtGui import QImage
 
-from . import device, firmware, light, render, ytdlp
+from . import __version__, device, firmware, light, log, render, ytdlp
 from .config import SLOT_ID, Config, book_id, gif_id
 from .modes import BY_ID, MODES, Mode
 from .modes.base import Animation, Dashboard, Flipbook, Part
@@ -38,6 +38,8 @@ MIN_UPLOAD_INTERVAL = 8.0     # seconds between flash writes, whatever the mode 
 REOPEN_INTERVAL = 3.0
 SILENT_AFTER = 2            # times in a row the cooler was found on USB and answered nothing, before it is called
                             # "silent" and no longer "missing" (see _device_step)
+ROUSE_FIRST = 3             # ... at each of the first so many of them deephack tries to wake it (Mystique.rouse),
+ROUSE_EVERY = 60.0          # and after those this often, in seconds: it takes a second or two of the engine's time
 RESTART_HOLD = 120.0        # seconds the cooler is left alone while Windows is asked to start it anew, at the most:
                             # its question waits for an answer, and whoever has the cooler open is in the way
 TICK = 0.5
@@ -115,6 +117,17 @@ def frame_jpeg(img: Image.Image, best: int = STILL_QUALITIES[0]) -> bytes:
     return jpeg
 
 
+def _told(error: BaseException) -> str:
+    """An error for the log: its kind, what it says, and the calls it came through, deephack's own and the
+    first of the USB library's (which says whether it was a write or a read that failed)."""
+    ours, calls = str(Path(__file__).parent), []
+    for call in traceback.extract_tb(error.__traceback__):
+        calls.append(call.name)
+        if not call.filename.startswith(ours):
+            break
+    return f"{type(error).__name__}: {error}" + (f" (in {' > '.join(calls)})" if calls else "")
+
+
 def to_qimage(img: Image.Image) -> QImage:
     """A mode's picture for the window. Straight from the RGB bytes: a mode may hand over twenty a second,
     and going through RGBA first took three times as long."""
@@ -163,6 +176,11 @@ class Engine(QThread):
         self._dev: device.Mystique | None = None
         self._dev_state = "missing" if use_device else "preview"   # connected | busy | missing | silent | preview
         self._silent = 0                  # times in a row the cooler was opened and did not answer its first command
+        self._rouse_next = 0.0            # when a cooler that goes on answering nothing is next tried to be woken
+        self._log = log.Log(config.path.parent / log.NAME)     # what happened to the cooler, for the morning after
+        self._noted_state = self._dev_state                    # ... the state that was last written there
+        self._draws = 0                   # pictures drawn since the cooler was opened, and when the last went out
+        self._draw_wall: float | None = None
         self._restarting = False          # Windows is being asked to start the cooler anew (restart_device)
         self._next_open = 0.0
         self._on_screen = None            # "ours" | "restore" | (screen, layout) of a sensor screen | None (unknown)
@@ -259,13 +277,16 @@ class Engine(QThread):
             if self._dev is not None:
                 self._drop_device()
             self._restarting, self._next_open = True, time.monotonic() + RESTART_HOLD
+            self._log.note("Windows is asked to start the cooler anew")
             threading.Thread(target=ask, name="restart cooler", daemon=True).start()
 
         def ask() -> None:
             try:
-                device.restart_in_windows()
-            except Exception:                    # noqa: BLE001  (then it is as it was, and the window says so)
+                self._log.note("Windows started the cooler anew" if device.restart_in_windows() else
+                               "Windows did not start the cooler anew: the answer was no, or it could not")
+            except Exception as e:               # noqa: BLE001  (then it is as it was, and the window says so)
                 traceback.print_exc()
+                self._log.note(f"asking Windows to start the cooler anew failed: {type(e).__name__}: {e}")
             self._commands.put(over)
 
         def over() -> None:
@@ -369,6 +390,8 @@ class Engine(QThread):
             self.previewChanged.emit(mode.id, *_placeholder_frames(mode), True)
 
     async def _main(self) -> None:
+        if self.use_device:
+            self._log.note(f"deephack {__version__} started")
         self._make_mode()
         modes_due = 0.0                       # when the modes are asked for a picture again (perf_counter)
         while not self._stop:
@@ -439,20 +462,32 @@ class Engine(QThread):
                 self._dev, self._dev_state, self._silent = None, "busy", 0
                 return
             except (RuntimeError, usb.core.USBError) as e:
+                self._log.note(("the cooler was opened and its first command failed: " if self._dev is not None else
+                                "the cooler was not opened: ") + _told(e), about="opening")
                 # A cooler that is on USB, lets itself be opened and answers nothing is not one that is
                 # missing, and no cable is to be checked: its first endpoint takes no packets any more. A
                 # direct drawing patch before 17 gets there when the rest of a frame comes late (issue
                 # #83), and nothing sent from here brings it back: the cooler is to be configured anew,
                 # which Windows does when it starts the device again (restart_device) or the PC is
                 # restarted. The window says so.
+                # With version 17 a cooler was found like that too, by another way that is not known, and
+                # answered again after a few questions that need nobody's leave (23 Dec 2026): those are
+                # asked first (_rouse), and a cooler that answers them is opened at the next step.
                 unanswered = self._dev is not None and isinstance(e, usb.core.USBTimeoutError)
+                woken = unanswered and self._rouse(now)
                 self._drop_device()
+                if woken:
+                    self._next_open, self._again = 0.0, DRAW_RETRY       # ... which is to come at once
+                    return
                 self._silent = self._silent + 1 if unanswered else 0
                 if self._silent >= SILENT_AFTER:
                     self._dev_state = "silent"
                 self._flash_checked(now)
                 return
             self._silent = 0
+            self._draws, self._draw_wall = 0, None
+            self._log.fresh()
+            self._log.note(f"the cooler was opened: firmware {self._firmware['version']}, patch {patch}")
             self._flash_checked(now)
             self._dev_state = "connected"
             self._on_screen = None
@@ -539,8 +574,9 @@ class Engine(QThread):
             elif self._on_screen != "ours" and self._ours is not None:
                 self._show_stored(self._ours[1], self._ours[0])
                 self._on_screen = "ours"
-        except (usb.core.USBError, RuntimeError):
+        except (usb.core.USBError, RuntimeError) as e:
             traceback.print_exc()
+            self._failed("showing a picture", e)
             self._drop_device()
 
     def _animation_slot(self, animation: Animation, send: bool) -> int:
@@ -658,6 +694,7 @@ class Engine(QThread):
                 self._again = DRAW_RETRY
                 return False
             self._drawn, self._drawn_at, self._veiled, self._refused = what, now, True, None
+            self._draws, self._draw_wall = self._draws + 1, time.time()
             if at is None:
                 self._page = what             # a whole picture: the page a part would lie on
         if picture is not None and (self._lit is None or self._lit[0] != what):
@@ -701,8 +738,9 @@ class Engine(QThread):
                 self._light_sent, self._light_at = told, now
             elif told != self._light_sent:
                 self._again = min(self._again or every, every - since)
-        except (usb.core.USBError, RuntimeError):
+        except (usb.core.USBError, RuntimeError) as e:
             traceback.print_exc()
+            self._failed("setting the lights", e)
             self._drop_device()
 
     def _draw_part(self, part: Part, now: float) -> None:
@@ -834,6 +872,39 @@ class Engine(QThread):
         if self._frame_seq != self._uploaded_seq:
             self._dev.send_sensors(**dash.values)
             self._uploaded_seq = self._frame_seq
+
+    def _failed(self, doing: str, error: BaseException) -> None:
+        """A line in the log about a cooler that is let go of: what was being done, what USB said and in
+        which call, and how many pictures had been drawn since it was opened, the last how long before."""
+        drawn = f"{self._draws} pictures drawn since it was opened"
+        if self._draw_wall is not None:
+            drawn += (f", the last at {time.strftime('%H:%M:%S', time.localtime(self._draw_wall))}, "
+                      f"{time.time() - self._draw_wall:.1f} s before")
+        self._log.note(f"the cooler is let go of, {doing}: {_told(error)} | {drawn}")
+
+    def _rouse(self, now: float) -> bool:
+        """The cooler is open and has not answered its first command: try to wake it (Mystique.rouse), at
+        each of the first ROUSE_FIRST tries in a row and every ROUSE_EVERY seconds after. True when it
+        answers again. What each question said goes into the log, which is how it will be known which of
+        them does it, and so does what the cooler knows of its last frame (firmware.last_frame)."""
+        if self._silent >= ROUSE_FIRST and now < self._rouse_next:
+            return False
+        self._rouse_next = now + ROUSE_EVERY
+        try:
+            woken, said = self._dev.rouse()
+        except Exception as e:                   # noqa: BLE001  (a try that goes wrong is one that did not help)
+            woken, said = False, [_told(e)]
+        self._log.note(("the cooler answers again, after: " if woken else "the cooler was tried to be woken and "
+                        "answers nothing still: ") + "; ".join(said), about="waking")
+        if woken:                                # ... and when it stopped, while the cooler still knows
+            try:
+                last = firmware.last_frame(self._dev, self._dev.draw_version())
+                if last is not None:
+                    self._log.note(f"its last frame began {last[0]:.1f} s before, at "
+                                   f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(time.time() - last[0]))}: {last[1]}")
+            except (usb.core.USBError, RuntimeError, ValueError) as e:
+                self._log.note("what the cooler knows of its last frame could not be read: " + _told(e))
+        return woken
 
     def _drop_device(self) -> None:
         if self._dev is not None:
@@ -1011,6 +1082,11 @@ class Engine(QThread):
         if state != self._last_state:
             self._last_state = state
             self.stateChanged.emit(state)
+        if self._dev_state != self._noted_state:
+            self._noted_state = self._dev_state
+            if self._dev_state != "connected":       # (that one is written when the cooler is opened)
+                self._log.note({"silent": "the cooler is on USB and answers nothing", "busy": "another program holds the cooler",
+                                "missing": "no cooler that can be talked to"}.get(self._dev_state, self._dev_state))
 
     def _shutdown(self) -> None:
         if self._dev is None:

@@ -1,5 +1,6 @@
 """The engine on a cooler with the direct drawing firmware: a mode's pictures are drawn from USB, not stored."""
 import random
+import re
 
 import pytest
 from PIL import Image
@@ -526,6 +527,115 @@ def test_a_cooler_that_answers_nothing_is_called_silent_and_not_missing(tmp_path
         eng._next_open = 0.0
         eng._device_step(True)
     assert seen() == "missing"
+
+
+def test_a_cooler_that_answers_nothing_is_asked_what_woke_one_before(cooler):
+    """On 23 Dec 2026 a cooler with patch 17 stood on one frame and answered nothing, and answered again
+    after its status was asked for, its two answering endpoints were listened to and its clock was set:
+    nothing that needs an administrator. The driver sends the same, and says what each of it said."""
+    cooler.direct = 17
+    with device.Mystique() as m:
+        m.set_mode(device.MODE_MOTION)
+        cooler.deaf = True
+        with pytest.raises(device.usb.core.USBTimeoutError):
+            m.set_mode(device.MODE_MOTION)
+        woken, said = m.rouse()
+        assert woken and not cooler.deaf and cooler.clock is not None and cooler.resets == []
+        assert [line.split(":")[0] for line in said] == [
+            "status", "status of endpoint 0x01", "status of endpoint 0x81", "status of endpoint 0x02",
+            "status of endpoint 0x82", "listening on 0x81", "listening on 0x82", "the time, endpoint 2",
+            "the patch's version, endpoint 1"]
+        assert all("Pipe error" in line for line in said[:6]) and "nothing" in said[6]       # as it was that morning
+        assert "answered 0a" in said[7] and "answered 201211" in said[8]      # (command 20: refused, as a question for
+        m.set_mode(device.MODE_MOTION)                                        # the version is, and the version: 17)
+        assert m.draw_version() == 17
+        # a cooler that is as it should be is asked the same and answers all of it
+        woken, said = m.rouse()
+        assert woken and said[0].startswith("status: 0000") and "nothing" in said[5] and "nothing" in said[6]
+
+    # the other kind (issue #83, a patch before 17): nothing of this arms its endpoint. Its pipes are reset
+    # as the last thing, the question is asked once more, and the answer is no
+    cooler.direct, cooler.shut = 16, True
+    with device.Mystique() as m:
+        woken, said = m.rouse()
+        assert not woken and cooler.resets == [0x01, 0x81] and cooler.shut
+        assert [line.split(":")[0] for line in said[-4:]] == [
+            "the patch's version, endpoint 1", "pipe 0x01 reset", "pipe 0x81 reset", "the patch's version once more"]
+        assert "nothing" in said[-4] and "nothing" in said[-1] and "answered" in said[-5]    # endpoint 2 takes its command
+
+
+def test_the_engine_wakes_a_cooler_that_answers_nothing_and_writes_down_how(tmp_path, monkeypatch, cooler):
+    """... and the engine does that by itself where it used to call the cooler silent and wait for Windows
+    to be asked. What happened is in device.log next to the settings: there was nothing to go by the
+    morning after, three times."""
+    cooler.direct = 17
+    eng = _engine(tmp_path, monkeypatch)
+    states = []
+    eng.stateChanged.connect(states.append)
+
+    def seen():
+        eng._emit_state(True)
+        return states[-1]["device"]
+
+    def log():
+        return (tmp_path / "device.log").read_text(encoding="utf-8").splitlines()
+
+    _show(eng, RED)
+    assert seen() == "connected" and log()[-1].endswith("the cooler was opened: firmware 2.70, patch 17")
+    cooler.now += 900.0                                                   # a quarter of an hour on, the next picture:
+    cooler.deaf = True
+    _show(eng, BLUE, steps=1)
+    assert seen() == "missing" and cooler.screen == _drawn(RED)
+    let_go = log()[-2]                                                    # (the last line is the state's)
+    assert "the cooler is let go of, showing a picture: USBTimeoutError" in let_go
+    assert let_go.count(" > ") >= 3 and "draw_jpeg > _direct > _ask_direct > write)" in let_go    # a write it was
+    assert "| 1 pictures drawn since it was opened, the last at " in let_go and let_go[:2] == "20"
+    eng._next_open = 0.0                                                  # (it was opened less than REOPEN_INTERVAL ago)
+    eng._device_step(True)                                                # opened, unanswered, woken
+    assert not cooler.deaf and eng._dev is None and eng._silent == 0 and seen() == "missing"
+    assert eng._next_open == 0.0 and eng._again == engine.DRAW_RETRY      # ... and to be opened at once
+    first, woke, knew = log()[-3:]
+    assert "the cooler was opened and its first command failed: USBTimeoutError" in first and "set_mode > command > write)" in first
+    assert "the cooler answers again, after: status: USBError: [Errno 32] Pipe error" in woke and "the patch's version, endpoint 1: answered" in woke
+    # ... and what the cooler still knew, before anything is drawn over it: when its last frame began, and that it came whole
+    size = len(cooler.screen[1])
+    assert re.search(rf"its last frame began 900\.0 s before, at 20\d\d-\d\d-\d\d \d\d:\d\d:\d\d: {size} of {size} bytes had come, "
+                     r"the patch is idle, 1 frames shown in the 1\.[23] h the cooler has been running$", knew), knew
+    _show(eng, BLUE)                                                      # ... and opened at the next step, with no wait
+    assert seen() == "connected" and cooler.screen == _drawn(BLUE)
+    assert "silent" not in {state["device"] for state in states}
+    assert "serial" not in " ".join(log()).lower() and cooler.uuid not in " ".join(log())
+
+
+def test_a_cooler_that_stays_silent_is_not_asked_all_the_time(tmp_path, monkeypatch, cooler):
+    """The kind that only Windows brings back (issue #83): the questions are asked at the first tries and
+    once a minute after, since they take a second or two of the engine's time each; the state is "silent"
+    as before, and the log says each thing once and how often it was the same."""
+    cooler.direct = 16
+    eng = _engine(tmp_path, monkeypatch)
+    _show(eng, RED)
+    cooler.shut = True
+    _show(eng, BLUE, steps=1)
+    for attempt in range(engine.ROUSE_FIRST + 4):
+        eng._next_open = 0.0
+        eng._device_step(True)
+    eng._emit_state(True)
+    assert eng._dev_state == "silent" and len(cooler.resets) == 2 * engine.ROUSE_FIRST      # two pipes each time
+    eng._rouse_next = 0.0                                                 # a minute later
+    eng._next_open = 0.0
+    eng._device_step(True)
+    assert len(cooler.resets) == 2 * engine.ROUSE_FIRST + 2
+    lines = (tmp_path / "device.log").read_text(encoding="utf-8").splitlines()
+    assert sum("its first command failed" in line for line in lines) == 1
+    assert sum("was tried to be woken and answers nothing still" in line for line in lines) == 1
+    assert sum("the cooler is on USB and answers nothing" in line for line in lines) == 1
+    cooler.shut = False                                                   # Windows started it anew
+    eng._next_open = 0.0
+    _show(eng, BLUE)
+    lines = (tmp_path / "device.log").read_text(encoding="utf-8").splitlines()
+    assert lines[-1].endswith("the cooler was opened: firmware 2.70, patch 16")
+    assert f"(opening: the same {engine.ROUSE_FIRST + 4} more times)" in "\n".join(lines[-3:])
+    assert f"(waking: the same {engine.ROUSE_FIRST} more times)" in "\n".join(lines[-3:])
 
 
 def test_windows_starts_a_silent_cooler_anew_when_asked(tmp_path, monkeypatch, cooler):

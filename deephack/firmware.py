@@ -66,6 +66,8 @@ HEAP, HEAP_SIZE = 0x8000_0000, 8 * 1024 * 1024       # LVGL's heap. Before each 
 UPLOAD_WAIT = 0x2000_0C2C                    # counts up while the firmware waits for an upload's header; 0 at any other time
 WAIT_POLL, WAIT_PATIENCE = 0.01, 3.0         # seconds: how often that is asked, and for how long (it begins after 0.4 s)
 BUFFERS = 0x2000_F004                        # the patch's three frame buffers (tools/fw/patch.py, STATE + 4): pointers
+STATE = 0x2000_F000                          # the patch's own RAM (its layout: tools/fw/patch.py, above SOURCE)
+TICKS = 0x2000_71DC                          # the firmware's count of milliseconds since the cooler started
 OFF_BUS, PATIENCE = 60.0, 300.0              # seconds to wait for the cooler to leave the bus, and to come back
 
 
@@ -250,6 +252,24 @@ def fresh(driver, patch: int) -> bool | None:
     if patch < device.PEEK_VERSION:
         return None
     return not any(driver.peek(BUFFERS, 12))
+
+
+def last_frame(driver, patch: int) -> tuple[float, str] | None:
+    """What the patch still knows of the frame it took last: how many seconds ago it began, by the cooler's
+    own count of milliseconds, and in words whether it came in whole, what the patch was doing, and how
+    long the cooler has been running. For the log about a cooler that had stopped answering, read before
+    anything is drawn again (docs/firmware-analysis.md, "Silent again"). None from a patch that cannot be
+    asked for its memory."""
+    if patch < device.PEEK_VERSION:
+        return None
+    state = driver.peek(STATE, 40)
+    now = struct.unpack("<I", driver.peek(TICKS, 4))[0]
+    size, received = struct.unpack_from("<II", state, 16)
+    began, shown = struct.unpack_from("<II", state, 32)
+    phase = {0: "idle", 1: "receiving", 2: "ready to show"}.get(state[0], str(state[0]))
+    return ((now - began) % 2 ** 32 / 1000,
+            f"{received} of {size} bytes had come, the patch is {phase}" + (", the frame was given up" if state[24] else "")
+            + f", {shown} frames shown in the {now / 3_600_000:.1f} h the cooler has been running")
 
 
 def upload_room(driver, patience: float = WAIT_PATIENCE) -> int | None:
