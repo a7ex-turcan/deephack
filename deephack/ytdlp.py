@@ -71,6 +71,12 @@ it does when YouTube says "not a bot": once more with the login, and that way fi
 2026.12.12 it was, the newest there is. With the switch off nothing is asked and the video will not
 open, which the Video mode says in words of its own (video.REFUSED).
 
+Two days later (23 Dec 2026) the same check let such streams through: asked for its first byte alone
+("bytes=0-0") a stream answered 206 and that byte, and asked for as FFmpeg asks ("bytes=0-", from the
+first byte on) the same address answered 403, to a plain request as to PyAV, before and after. One video
+of two did so, and the other could be read whole. So the stream is asked for as the decoder asks
+(`ASK_AS`), and the answer is not read.
+
 Whose certificates yt-dlp trusts: the Windows stores', as before certifi came with deephack (deephack/net.py).
 With certifi installed yt-dlp would trust its list alone, and stop working behind an antivirus or a proxy
 that reads HTTPS with a root of its own. `QUIET` says no to that, and is said with every question to yt-dlp.
@@ -115,6 +121,7 @@ MOST_WAIT = 60.0                                 # seconds waited for a stream t
 LOGIN_FIRST = HOUR                               # seconds YouTube is asked with the browser's login first, once it has
                                                  # taken this PC for a bot (extract())
 READ_WITHIN = 10.0                               # seconds a stream may take to say whether it may be read (refused_to_read())
+ASK_AS = "bytes=0-"                              # ... asked for as FFmpeg asks: a stream may answer one byte and refuse this
 # Browsers whose cookies yt-dlp reads: (yt-dlp's name, the name, how Windows' ProgId for a link begins when it is the default)
 BROWSERS = (("firefox", "Firefox", "FirefoxURL"), ("edge", "Edge", "MSEdgeHTM"), ("chrome", "Chrome", "ChromeHTML"),
             ("brave", "Brave", "BraveHTML"), ("opera", "Opera", "Opera"), ("vivaldi", "Vivaldi", "VivaldiHTM"))
@@ -275,16 +282,17 @@ def extract(link: str, process: bool = True, **more) -> dict:
 
 
 def refused_to_read(info: dict) -> bool:
-    """YouTube handed this stream out and will not let it be read: asked for its first byte, once it is
-    due (`wait_until_ready`), its address answers 403. False for an answer with no stream in it (a list,
-    a question that was not to pick one), and when the asking itself goes wrong: whoever opens the
-    stream finds that out."""
+    """YouTube handed this stream out and will not let it be read: asked for as the decoder asks, from
+    its first byte on (`ASK_AS`), once it is due (`wait_until_ready`), its address answers 403. Nothing of
+    it is read: the answer's first line says it. False for an answer with no stream in it (a list, a
+    question that was not to pick one), and when the asking itself goes wrong: whoever opens the stream
+    finds that out."""
     part = next((part for part in info.get("requested_formats") or [info]
                  if str(part.get("url") or "").startswith(("http://", "https://"))), None)
     if part is None:
         return False
     wait_until_ready(info)
-    headers = {**(part.get("http_headers") or info.get("http_headers") or {}), "Range": "bytes=0-0"}
+    headers = {**(part.get("http_headers") or info.get("http_headers") or {}), "Range": ASK_AS}
     try:
         with net.urlopen(urllib.request.Request(part["url"], headers=headers), timeout=READ_WITHIN):
             return False

@@ -633,7 +633,7 @@ def test_a_stream_may_not_be_read_when_its_address_answers_403(own, monkeypatch)
     one = {"url": "https://stream/picture", "http_headers": {"User-Agent": "a browser"}}
     answers[:] = [refused(403), Answer(), refused(404), OSError("no net")]
     assert [REAL_REFUSED(one) for _ in range(4)] == [True, False, False, False]       # 403 alone is YouTube refusing
-    assert asked[0] == ("https://stream/picture", {"User-agent": "a browser", "Range": "bytes=0-0"}, ytdlp.READ_WITHIN)
+    assert asked[0] == ("https://stream/picture", {"User-agent": "a browser", "Range": "bytes=0-"}, ytdlp.READ_WITHIN)   # as FFmpeg asks: one byte may be had of a stream that is refused
     assert waited == [0, 1, 2, 3]                                         # (asked once it is due, not before)
     # picture and sound apart: the first of them that is on the net, asked as that one is to be
     del asked[:]

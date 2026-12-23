@@ -8,6 +8,10 @@ the release is cut.
 "Patch" is the direct drawing patch for the cooler's firmware. The app carries it and installs it from
 Settings; a newer one is offered there when the cooler has an older one.
 
+## Unreleased
+
+- **YouTube refusing a PC without saying so, once more.** Some days YouTube lets the first byte of such a video be read and refuses the rest, so the check of 0.29.0 took the video for one that plays, and a playlist went from video to video with none playing. The video is now asked for the way the player reads it.
+
 ## 0.29.0 (2026-12-21)
 
 - **Video: YouTube playlists.** A link to a playlist plays its videos one after the other, from the one the link is to, and round again. **Previous** and **Next** are new buttons (and keys), and the window says which video of how many is on. After a restart it goes on with the video it was at. *A link to a playlist* on the mode's page plays the one video over and over, as before.
