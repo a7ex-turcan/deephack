@@ -12,6 +12,7 @@ Settings; a newer one is offered there when the cooler has an older one.
 
 - **YouTube refusing a PC without saying so, once more.** Some days YouTube lets the first byte of such a video be read and refuses the rest, so the check of 0.29.0 took the video for one that plays, and a playlist went from video to video with none playing. The video is now asked for the way the player reads it.
 - **A cooler that stops answering.** A cooler with the newest firmware patch stood on one picture overnight and answered nothing, and came back after a few harmless questions over USB. deephack now asks those by itself before it calls the cooler silent, and keeps a short log of what happens to the cooler (`device.log` in its settings folder).
+- **A cooler whose screen stands still.** The cooler's own firmware once waited for its memory card with no end: the screen stood on one frame, and what deephack sent was taken and never shown. deephack now notices within 20 seconds, restarts the cooler by itself when it finds it in that wait, and says so in the window when the screen stands still for another reason.
 
 ## 0.29.0 (2026-12-21)
 

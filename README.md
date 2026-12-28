@@ -175,6 +175,12 @@ How it is done is at the head of [`deephack/update.py`](deephack/update.py).
   has Windows start the cooler again (Windows asks for an administrator's rights). What happened to the
   cooler is written down in `%APPDATA%\deephack\device.log`: when it was opened, when it stopped answering
   and what was tried. If yours does this, that file is what to put in an issue.
+- **A cooler whose screen stands still while it answers.** Once the cooler's own firmware waited for its
+  memory card with no end: its animation stood on one frame for 17 hours, and whatever was sent to it was
+  taken and not shown. deephack notices after 20 seconds, restarts the cooler by itself when it finds it
+  in that wait (it takes a second and erases nothing), and writes down what it found in `device.log`. If
+  the window says that the screen stands still, take the cooler's power away: PC off and its power supply
+  off for half a minute, since the cooler keeps its power while the PC restarts.
 - Only the MYSTIQUE (USB `3633:0009`, 480x640 portrait) is supported. The MYSTIQUE PLUS appears to share
   much of the protocol but is untested.
 

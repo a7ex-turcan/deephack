@@ -55,6 +55,12 @@ SILENT = ("The cooler is connected and answers nothing, so its screen stands sti
           "happened is written down in device.log, in deephack's settings folder.")
 # (the engine's "silent": issue #83, which version 17 of the direct drawing firmware ended, and once more on 23 Dec 2026
 # with that version, by a way that is not known)
+FROZEN = ("The cooler answers, and its screen stands still: the cooler's own program is stuck, and nothing that is "
+          "sent to it is shown. deephack restarts the cooler by itself when it finds it waiting for its memory card "
+          "with no end; that did not help here, or this is something else. Taking the cooler's power away does it: "
+          "switch the PC off, and its power supply too for half a minute, since the cooler keeps its power while the "
+          "PC restarts. What deephack found is written down in device.log, in its settings folder.")
+# (the engine's "frozen": seen on 28 Dec 2026, when the stock firmware waited for a block from its SD card that did not come)
 
 
 def _card() -> tuple[QFrame, QVBoxLayout]:
@@ -1016,11 +1022,16 @@ class MainWindow(QMainWindow):
             self._dot.set_color(style.ERR)
             self._device_title.setText("Cooler does not answer")
             self._device_sub.setText("Windows is asked to restart it" if state.get("restarting") else "It needs a restart")
+        elif dev == "frozen":
+            self._dot.set_color(style.ERR)
+            self._device_title.setText("Cooler's screen stands still")
+            self._device_sub.setText("It needs its power taken away")
         else:
             self._dot.set_color(style.ERR)
             self._device_title.setText("Cooler not found")
             self._device_sub.setText("Check the USB header cable")
-        self._banner.setVisible(dev in ("busy", "silent"))
+        self._banner.setVisible(dev in ("busy", "silent", "frozen"))
+        self._banner_button.setVisible(dev != "frozen")         # (nothing to press: what helps is done by hand)
         if dev == "busy":
             running = state["deepcool_running"]
             self._banner_text.setText("The DeepCool app is running and holds the display exclusively. Quit it to let deephack draw."
@@ -1029,6 +1040,8 @@ class MainWindow(QMainWindow):
         elif dev == "silent":
             self._banner_text.setText(SILENT)
             self._banner_button.setText("Restart the cooler")
+        elif dev == "frozen":
+            self._banner_text.setText(FROZEN)
         self._banner_button.setEnabled(not (dev == "silent" and state.get("restarting")))
         if self._viewing == self._live:
             now = state.get("mode_status", "")
@@ -1046,6 +1059,8 @@ class MainWindow(QMainWindow):
             text = f"Preview · the cooler shows {BY_ID[self._live].title}"
         elif not self.config.get("enabled"):
             text = "Paused · the cooler shows your own stored image"
+        elif s and s.get("device") == "frozen":
+            text = "Preview only · the cooler's screen stands still"
         elif not s or s.get("device") != "connected":
             text = "Preview only · not connected to the cooler"
         elif self._placeholder:

@@ -71,9 +71,12 @@ LIGHTS = 14                 # seven up the left side of the screen, then seven d
 LIGHT_STEP = 0.016          # seconds between two steps of the cooler's fade
 LIGHT_KEEP = 3.0            # seconds without the command after which the cooler picks the colours itself again
 WRITABLE = ((0x2000_0000, 0x2001_0000), (0x8000_0000, 0x8080_0000))      # what poke may be asked for: RAM
-READABLE = ((0x0000_0000, 0x0008_0000), (0x2000_0000, 0x2001_0000), (0x8000_0000, 0x8080_0000))
+READABLE = ((0x0000_0000, 0x0008_0000), (0x2000_0000, 0x2001_0000), (0x8000_0000, 0x8080_0000),
+            (0x4000_1830, 0x4000_1834))
                             # what peek may be asked for: the chip's flash, its RAM, the SDRAM. An address
-                            # that is not memory stops the cooler until it is switched off and on
+                            # that is not memory stops the cooler until it is switched off and on. And one
+                            # word that is none: the flags of the SD card's controller, which reading leaves
+                            # as they are (firmware.standstill)
 PART_STEP = 16              # a part is so many pixels wide and high, or a multiple: whole blocks of a 4:2:0 JPEG
 DIRECT_MAX = 128 * 1024     # bytes of JPEG the patched firmware takes for one frame
 DIRECT_ASK = 0.004          # seconds between two asks while it says "later": it needs some 50 ms for a frame, and

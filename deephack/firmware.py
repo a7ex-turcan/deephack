@@ -47,6 +47,8 @@ import struct
 import time
 from pathlib import Path
 
+import usb.core
+
 from . import device, firmware_patch
 from .config import config_dir
 
@@ -68,6 +70,16 @@ WAIT_POLL, WAIT_PATIENCE = 0.01, 3.0         # seconds: how often that is asked,
 BUFFERS = 0x2000_F004                        # the patch's three frame buffers (tools/fw/patch.py, STATE + 4): pointers
 STATE = 0x2000_F000                          # the patch's own RAM (its layout: tools/fw/patch.py, above SOURCE)
 TICKS = 0x2000_71DC                          # the firmware's count of milliseconds since the cooler started
+# The stock firmware waiting for its SD card for ever (docs/firmware-analysis.md, "A read of the card that never ends")
+CARD_FLAGS = 0x4000_1830                     # the flags of the card's controller (SDIO.IF)
+CARD_READY, CARD_ERROR, CARD_LATE = 1 << 5, 1 << 15, 1 << 20     # a block is there | an error | no data in time
+CARD_WAIT = range(0x0003_0F60, 0x0003_0F86)  # 2.70's wait for a block in its read of the card (0x30EE0): for "a block
+                                             # is there" alone, which never comes after an error
+RETURN_AT = 0x2000_B250                      # where USB's interrupt keeps the place the main code goes on at, while
+                                             # that is in the wait for a block of an animation's file
+RESTART = 0x0002_E35A                        # the firmware's own restart, as after an update (0x2E354), entered past
+                                             # its "interrupts off": what it does next turns each of them off
+LOOKS = 6                                    # times the main code is looked for in its wait before that is believed
 OFF_BUS, PATIENCE = 60.0, 300.0              # seconds to wait for the cooler to leave the bus, and to come back
 
 
@@ -270,6 +282,47 @@ def last_frame(driver, patch: int) -> tuple[float, str] | None:
     return ((now - began) % 2 ** 32 / 1000,
             f"{received} of {size} bytes had come, the patch is {phase}" + (", the frame was given up" if state[24] else "")
             + f", {shown} frames shown in the {now / 3_600_000:.1f} h the cooler has been running")
+
+
+def standstill(driver, patch: int) -> tuple[bool, str] | None:
+    """Of a cooler that answers every command and shows nothing: whether its main code is in the stock
+    firmware's wait for a block from the SD card, and words about it for the log. None from a patch that
+    cannot be asked (before version 10, which cannot be told to write either).
+
+    The firmware answers commands from USB's interrupt; a frame is shown, and a stored picture loaded, by
+    its main code. That reads the card with a wait for "a block is there" which looks at nothing else: when
+    the card's controller says "error" in its place (no data in time, on 28 Dec 2026, in the middle of an
+    animation's file) the wait has no end, the screen stands on what it showed, and the patch takes one
+    frame and says "later" to every one after it. While the main code is in that wait, the address it goes
+    on at when USB's interrupt is over lies at RETURN_AT, and is one of the wait's own: seen so with patch
+    17 and the wait for an animation's file. Another way into the wait would have it elsewhere, and is not
+    found by this."""
+    if patch < device.POKE_VERSION:
+        return None
+    flags = struct.unpack("<I", driver.peek(CARD_FLAGS, 4))[0]
+    at = [struct.unpack("<I", driver.peek(RETURN_AT, 4))[0] for _ in range(LOOKS)]
+    waits = all(pc in CARD_WAIT for pc in at) and bool(flags & CARD_ERROR) and not flags & CARD_READY
+    said = "no error" if not flags & CARD_ERROR else "an error, no data in time" if flags & CARD_LATE else "an error"
+    return waits, (f"the card's controller says {said} ({flags:#010x}), " +
+                   ("and the main code waits for a block from the card, which will not come" if waits else
+                    "and the main code is not found in its wait for the card (" + " ".join(f"{pc:#x}" for pc in sorted(set(at))) + ")"))
+
+
+def restart(driver) -> bool:
+    """Have a cooler whose main code waits for its card (`standstill`) restart: the address the main code
+    goes on at is set to the firmware's own restart (RESTART), which turns the interrupts off, resets the
+    chip's peripherals and starts the watchdog with the shortest time, as it does after an update. One word
+    of RAM is written, after one more look that the main code is still in the wait; False, and nothing
+    written, when it is not. Nothing is erased and nothing flashed. On 28 Dec 2026 the cooler was off the
+    bus for half a second after it and answered within a second, its count of milliseconds begun anew, and
+    took frames as ever."""
+    if struct.unpack("<I", driver.peek(RETURN_AT, 4))[0] not in CARD_WAIT:
+        return False
+    try:
+        driver.poke(RETURN_AT, RESTART)
+    except usb.core.USBError:                # the answer may not come any more: the cooler is restarting
+        pass
+    return True
 
 
 def upload_room(driver, patience: float = WAIT_PATIENCE) -> int | None:

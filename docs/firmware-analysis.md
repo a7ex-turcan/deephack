@@ -998,8 +998,107 @@ will say which question it is.
 On the cooler, once it was well again (23 Dec 2026): `rouse()` took 0.64 s and said the status `0000`
 five times in 2 to 3 ms each, nothing heard on either endpoint in 312 ms, and both commands answered;
 the app, started after it, wrote "deephack 0.29.0 started" and "the cooler was opened: firmware 2.70,
-patch 17" and played its video. Waking a cooler that is in that state has not been seen since: there
-is no way known to put one there.
+patch 17" and played its video.
+
+**Seen working since** (23 and 24 Dec 2026, by `device.log`): twelve times between 18:56 and 08:20 a
+write to the cooler ended in "Pipe error", the cooler was let go of, did not answer its first command
+when opened, and answered again after `rouse()`, within three seconds each time. Which of the questions
+does it is still not told apart: all of them are asked each time. One of the twelve was at 08:42:52 on
+the 24th, when the PC's USB controller reset itself and everything on it left the bus (the controller's
+own log); nothing is logged by Windows at the other eleven.
+
+#### A read of the card that never ends
+
+**What was seen** (28 Dec 2026). The cooler stood on one frame of DeepCool's own animation. DeepCool's
+app had held the cooler since the sign-in on 25 Dec (`device.log`: "another program holds the cooler" at
+21:57:55) and ended on the 28th at 09:06:49, its log saying "winusb device update fail: Transfer sequence
+error" nine seconds before; who or what ended it is not known. deephack opened the cooler at 09:06:51 and
+played a playlist to it for 23 minutes. Nothing of that was on the glass, nothing was in the window and
+nothing in `device.log`.
+
+**What the cooler said**, with the app stopped, patch 17:
+
+- It answered every command at once. The patch's RAM, three times three seconds apart and the same: one
+  frame of 2375 bytes, come in whole, **ready to show and never shown** (phase 2), begun at 09:06:51;
+  the count of frames shown standing still; the count of milliseconds running right (3.00 s in 3.00 s),
+  259.8 hours since the cooler started.
+- The processor's own registers, read with the patch's `21` (it reads them a byte at a time, which this
+  chip allows): no fault (`CFSR`, `HFSR` and `SHCSR` zero), interrupts 0, 4, 18, 77 and 79 enabled and
+  none of them pending, all at priority 0, SysTick at the lowest and on time.
+
+So commands were answered, which USB's interrupt does (IRQ 77), the clock ran, which SysTick does, and
+the main code, which shows a frame and plays an animation, did not get on.
+
+**Where the main code was.** All of the RAM read three times (1.4 s): of ten places where an interrupt's
+return value (`0xFFFFFFA8`) has something like a frame above it, one differed from reading to reading, at
+`0x2000B238`: the program counter in it (`0x2000B250`) between `0x30F60` and `0x30F84`, `r3` `0x40001820`.
+The other nine are what earlier interrupts left in parts of the stack that nothing has written since;
+three of them were taken for the live one before this was done, and said other things. (The frames are the
+long ones here, `0x68` bytes with room for the FPU's registers. The live one is the one USB's own handler
+has its four registers right under.)
+
+`0x30EE0` is the read of blocks from the SD card, and `0x30F60` to `0x30F84` its wait for a block:
+
+- It sets the block count and size, the address and the command (`0x12220036`: read several blocks),
+  and waits for "command done" (bit 0 of the controller's flags at `0x40001830`). That wait has two ways
+  out: "error" (bit 15, returns 1) and "no answer to the command" (bit 16, returns 2).
+- Then, for each block, it waits for "a block is there" (bit 5) **and looks at nothing else**, takes 128
+  words from the data register, and at the end waits for "transfer done" (bit 1), again with no other way
+  out (`0x31030`).
+- Its caller (`0x3F594`, the file system's "read from the disk") takes anything but 0 for an error, and
+  remembers it in `0x20000208`, so that the next read fails at once until the card is set up anew.
+
+The controller's registers at the standstill: 64 blocks of 512 bytes from block `0x7664`, the card's
+answer to the command `0x900` (ready, in its state for transfers), the data line still held for the read
+(`0x01FF0206`, read as such a controller's state usually is), and the flags `0x00108000`: **"error" and "no data in time"** (bits 15 and 20). The card took the command
+and sent nothing within the controller's time; the firmware waits for bit 5, which cannot come any more.
+
+**When.** The newest values of the count of milliseconds that the main code left in the RAM are four
+within one second, one of them in the part of its stack that is in use (`0x2000B3CC`), and none later:
+17.7 hours before the reading, **on 27 Dec at about 16:03**, 242 hours into the cooler's run.
+
+**Not known:** why the card sent no data (busy with itself for longer than the controller waits, or
+wearing out), and so whether it comes again; and whether the standstill is what DeepCool's app failed on
+at 09:06:40, after 17 hours of it.
+
+**Getting it out.** The address the main code goes on at when USB's interrupt is over lies in that frame,
+and the patch's `22` writes a word of RAM from that interrupt. Written there: the firmware's own restart
+(`0x2E354`, what it does after an update: interrupts off, each of them off at the controller, the chip's
+peripherals reset through `SYS` `+0x720` to `+0x728`, and the watchdog at `0x400A0800` started with the
+shortest time), entered at `0x2E35A`, past its first two instructions. The wait is made of conditional
+blocks, their state comes back with the frame, and "interrupts off" inside one is not defined; what
+follows turns every interrupt off at the controller anyway, and the condition is one that holds as long
+as the wait goes on. The cooler left the bus within half a second and answered one second after the
+write, its count of milliseconds at 1.0 s, patch 17, the card's flags zero. deephack, started 13 seconds
+after the write, had 812 frames shown 35 seconds later. Nothing was erased or flashed, and nobody touched
+the cooler. (A first try went into one of the nine leftovers and did nothing.)
+
+**What the app does now.**
+
+- `firmware.standstill(driver, patch)` reads the card's flags (the one word outside the memory that
+  `Mystique.peek` lets through: reading it changes nothing; the data register 16 bytes before it must
+  never be read) and looks six times whether the address at `0x2000B250` is one of the wait's.
+  `firmware.restart(driver)` looks once more and writes the one word.
+- The engine counts for how long frames have been refused, each start over left aside (`_draw`). After 20
+  seconds (`FROZEN_AFTER`) it writes into `device.log` that the cooler answers and takes no frame, since
+  which one, and what `standstill` found; a cooler in the wait is sent into its restart and opened two
+  seconds later, three times an hour at most (`RESTARTS`). Any other standstill, or one that comes back
+  each time, is the state "frozen": the window says that the screen stands still and that the cooler's
+  power is to be taken away (it keeps it while the PC restarts), and it ends when a frame is taken.
+- Tests: the model of the cooler has the standstill as it was seen (`halt("card")`: commands answered, one
+  frame taken and held, "later" after it, the flags and the address as read) and one that is not the
+  wait (`halt("other")`), into which nothing may be written.
+
+On the cooler, well again: `standstill` took 2 ms and said "no error (0x00000000)" and that the main code
+is not in the wait, and `restart` wrote nothing. **Not seen:** the engine doing all of it on a cooler in
+the wait; there is no way known to make the card fail.
+
+**Limits.** It is found only while deephack has the cooler and draws to it with a patch from version 10
+on. And the frame lies where it lay with patch 17 and the wait coming from the animation's player; the
+same wait reached another way (a still being loaded) would have it elsewhere, and be "frozen". Both
+would be over with a patch that gives the wait its way out at "error", as the command's wait has, and a
+command that restarts the cooler from USB's interrupt whatever the main code is doing: not written yet,
+and a flash.
 
 #### On the cooler
 

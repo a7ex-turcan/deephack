@@ -29,6 +29,8 @@ BUFFERS = 0x2000_F004                   # the patch's three buffers
 STATE, TICKS = 0x2000_F000, 0x2000_71DC     # the patch's RAM (+16 size, +20 received, +32 tick at start, +36 frames
                                             # shown), and the firmware's milliseconds since the cooler started
 STARTED = 3600.0                        # seconds the cooler had been running when the test began
+CARD_FLAGS, RETURN_AT, RESTART = 0x4000_1830, 0x2000_B250, 0x0002_E35A      # see deephack.firmware.standstill
+CARD_WAIT = (0x30F60, 0x30F6C, 0x30F84, 0x30F64, 0x30F7C, 0x30F70)          # where the main code was found, look after look
 WAIT_BEGINS = 2                         # the wait begins a moment after 0F: this many looks at it see 0 first
 GIVEN_UP = 2.0                          # seconds after "go ahead" at which the patch gives a frame up
 LATE_DROPPED = 17                       # the version of the patch that throws away what comes of the frame after that
@@ -71,6 +73,11 @@ class CoolerModel:
         self.shut = False                       # endpoint 1 takes nothing any more (see _gives_up)
         self._last_frame = [0, 0, 0.0]          # size, bytes received and when it began, of the frame drawn last
         self.deaf = False                       # as a cooler with patch 17 was found on 23 Dec 2026: see `_hears`
+        self.halted: str | None = None          # the main code stands still, "card" or "other": see `halt`
+        self._stands_on = None                  # ... on this screen
+        self._held = False                      # ... and the patch has a frame that nobody shows
+        self._looks = 0
+        self.restarts = 0                       # times the firmware was sent into its own restart
         self._heard: set = set()
         self.resets: list[int] = []             # pipes the host has reset (clear_halt)
         self.late = 0                           # bytes of a frame that came after it was given up, and were dropped
@@ -97,6 +104,8 @@ class CoolerModel:
     # ---- what the firmware shows
     @property
     def screen(self):
+        if self.halted:
+            return self._stands_on
         if self.mode == device.MODE_SITUATIONAL:
             return ("dashboard", self.dashboard)
         if self.mode == device.MODE_RECORDER:
@@ -192,6 +201,28 @@ class CoolerModel:
         return queue.pop(0)
 
     # ---- memory, as far as anything here looks at it (command 21, patch 4)
+    # ---- a cooler whose main code stands still (docs/firmware-analysis.md, "A read of the card that never ends")
+    def halt(self, how: str = "card") -> None:
+        """Seen on 28 Dec 2026: the main code waits for a block from the SD card that does not come. Commands
+        are answered as ever (from USB's interrupt) and the screen stands on what it showed; the patch takes
+        one frame, which nobody shows, and says "later" to each one after. The card's flags say "error", and
+        the address the main code would go on at is one of the wait's: set to the firmware's restart, it
+        restarts the cooler. "other": a standstill somewhere else, which looks the same from USB, and where
+        a word written at that place would go into whatever the main code keeps there."""
+        self.halted, self._stands_on, self._held = how, self.screen, False
+
+    def goes_on(self) -> None:
+        """... and its end without a restart: the frame that was held is dropped here."""
+        self.halted, self._held = None, False
+
+    def _restarted(self) -> None:
+        """The firmware's own restart: what it showed, what was drawn and what it was told are gone."""
+        self.halted, self._held, self.restarts = None, False, self.restarts + 1
+        self.mode = self.shown = self.drawn = self._drawing = self.part = None
+        self.buffers, self.lights = False, None
+        self._animated = self.stuck = False
+        self.log.append(("restarted",))
+
     def _peeks(self) -> bool:
         return int(self.direct) >= device.PEEK_VERSION
 
@@ -209,7 +240,11 @@ class CoolerModel:
             words[BUFFERS + 4 * i] = 0x802BAB64 + 0x20014 * i if self.buffers else 0
         size, received, began = self._last_frame
         words.update({STATE + 16: size, STATE + 20: received, STATE + 32: round((STARTED + began) * 1000),
-                      STATE + 36: self.draws + self.parts, TICKS: round((STARTED + self.now) * 1000)})
+                      STATE + 36: self.draws + self.parts, TICKS: round((STARTED + self.now) * 1000),
+                      STATE: 2 if self._held else 0, RETURN_AT: 0x0003_F613})
+        if self.halted == "card":
+            self._looks += address == RETURN_AT
+            words.update({CARD_FLAGS: 0x0010_8000, RETURN_AT: CARD_WAIT[self._looks % len(CARD_WAIT)]})
         up = self._upload
         if up is not None and up["stage"] == "header" and not up["files"]:
             up["looks"] = up.get("looks", 0) + (address == UPLOAD_WAIT)
@@ -298,6 +333,13 @@ class CoolerModel:
         elif cmd == device.CMD_PEEK and self._peeks():
             address, count = struct.unpack_from("<IB", payload)
             reply = self._memory(address, min(count, device.PEEK_MOST))
+        elif cmd == device.CMD_POKE and int(self.direct) >= device.POKE_VERSION:
+            address, count, value = struct.unpack_from("<IBI", payload)
+            if address == RETURN_AT and value == RESTART and self.halted == "card":
+                self._restarted()
+            elif address == RETURN_AT:
+                self._violate(f"{value:#x} written where the main code's return address lies only while it waits for the card")
+            reply = struct.pack("<I", value)
         elif cmd == device.CMD_GET_UUID:
             reply = b"\x00" + self.uuid.encode()
         elif cmd == device.CMD_DIRECT and self.direct:
@@ -305,7 +347,7 @@ class CoolerModel:
             box = (x, y, width, height) if width and int(self.direct) >= device.DIRECT_PARTS else None    # (an older
             if not 0 < size <= device.DIRECT_MAX:                                # patch does not look at those bytes)
                 status = device.DIRECT_REFUSED
-            elif self.stuck:
+            elif self.stuck or self._held:
                 status = device.DIRECT_LATER
             elif box and self.screen[0] != "drawn":
                 status = device.DIRECT_NO_PAGE      # a part goes on a page that was drawn, and only while that is on show
@@ -346,6 +388,9 @@ class CoolerModel:
         if len(frame["data"]) < frame["size"]:
             return
         self._drawing = None
+        if self.halted:                 # taken whole, and the main code is not there to show it
+            self._held = True
+            return
         # Patch 1, seen on the cooler: after an animation one frame is taken, then "later" for good (the
         # frame is never shown, issue #22). Patch 2 shows frames in that state too.
         self.stuck = self._animated and int(self.direct) < 2

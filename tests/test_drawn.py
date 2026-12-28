@@ -5,7 +5,7 @@ import re
 import pytest
 from PIL import Image
 
-from deephack import device, engine
+from deephack import device, engine, firmware
 from deephack.config import GIF_SLOT_ID, SLOT_ID, Config, gif_id
 from deephack.modes.base import Animation, Part
 
@@ -691,3 +691,123 @@ def test_windows_starts_a_silent_cooler_anew_when_asked(tmp_path, monkeypatch, c
     assert asked == [1] and seen("restarting") is False
     _show(eng, BLUE)
     assert looked and seen() == "connected" and cooler.screen == _drawn(BLUE)
+
+
+def _watched(tmp_path, monkeypatch, cooler):
+    """An engine on a cooler with patch 17 that looks into refused frames at once, what the window is told
+    of the cooler, and the log's lines."""
+    cooler.direct = 17
+    monkeypatch.setattr(engine, "FROZEN_AFTER", -1.0)
+    eng = _engine(tmp_path, monkeypatch)
+    states = []
+    eng.stateChanged.connect(states.append)
+
+    def seen():
+        eng._emit_state(True)
+        return states[-1]["device"]
+
+    seen.all = states
+    return eng, seen, lambda: (tmp_path / "device.log").read_text(encoding="utf-8").splitlines()
+
+
+def test_a_cooler_whose_own_program_waits_for_its_card_is_restarted(tmp_path, monkeypatch, cooler):
+    """Seen on 28 Dec 2026: the cooler answered every command and its screen stood still, the stock firmware
+    waiting for a block from its SD card that did not come. deephack drew to it for 23 minutes: one frame
+    was taken, each one after it refused, and nothing was said or written down. The engine now looks why no
+    frame is taken, writes down what it finds, and sends a cooler in that wait into its own restart."""
+    eng, seen, log = _watched(tmp_path, monkeypatch, cooler)
+    _show(eng, RED)
+    assert seen() == "connected" and cooler.screen == _drawn(RED)
+    cooler.halt("card")
+    _show(eng, BLUE, steps=1)                                             # taken, and shown by nobody
+    assert cooler.screen == _drawn(RED) and eng._unshown is None
+    _show(eng, RED, steps=1)                                              # "later"
+    assert eng._unshown is not None and eng._dev is not None and cooler.restarts == 0 and seen() == "connected"
+    eng._device_step(True)                                                # ... and still: looked into
+    assert cooler.restarts == 1 and eng._dev is None and seen() == "missing"
+    found, sent = log()[-3:-1]                                            # (the last line is the state's)
+    size = len(engine.frame_jpeg(BLUE))
+    assert re.search(rf"the cooler answers and takes no frame since the one that began at 20\d\d-\d\d-\d\d \d\d:\d\d:\d\d "
+                     rf"\({size} of {size} bytes had come, the patch is ready to show, 1 frames shown in the 1\.0 h the cooler has "
+                     r"been running\): the card's controller says an error, no data in time \(0x00108000\), and the main code "
+                     r"waits for a block from the card, which will not come$", found), found
+    assert sent.endswith("the cooler was sent into its own restart, out of its wait for the card")
+    assert [entry for entry in cooler.log if entry[0] == "cmd" and entry[1] == device.CMD_POKE] != [] and cooler.log[-1] == ("restarted",)
+    eng._device_step(True)                                                # not opened before the restart is over
+    assert eng._dev is None
+    eng._next_open = 0.0                                                  # RESTART_TAKES later
+    _show(eng, RED)
+    assert seen() == "connected" and cooler.screen == _drawn(RED) and "frozen" not in {state["device"] for state in seen.all}
+    assert "serial" not in " ".join(log()).lower() and cooler.uuid not in " ".join(log())
+
+
+def test_a_standstill_that_is_not_the_wait_for_the_card_is_told_and_nothing_is_written(tmp_path, monkeypatch, cooler):
+    """... and any other standstill looks the same from USB. Nothing is written into such a cooler: the
+    window says that its screen stands still and what helps (the engine's "frozen"), the log what was
+    found, once for as long as it stays the same, and it is over when a frame is taken."""
+    eng, seen, log = _watched(tmp_path, monkeypatch, cooler)
+    _show(eng, RED)
+    cooler.halt("other")
+    _show(eng, BLUE, steps=1)
+    _show(eng, RED, steps=2)
+    assert seen() == "frozen" and cooler.restarts == 0 and eng._dev is not None and cooler.screen == _drawn(RED)
+    assert not [entry for entry in cooler.log if entry[0] == "cmd" and entry[1] == device.CMD_POKE]
+    lines = log()
+    assert "the cooler answers and takes no frame since the one that began at 20" in lines[-1]
+    assert lines[-1].endswith("the card's controller says no error (0x00000000), and the main code is not found in its wait "
+                              "for the card (0x3f613)")
+    eng._device_step(True)                                                # not looked into at every step ...
+    eng._frozen_next = 0.0
+    eng._device_step(True)                                                # ... and a minute later the same: not written twice
+    assert log() == lines and seen() == "frozen"
+    cooler.goes_on()
+    _show(eng, BLUE)
+    assert seen() == "connected" and cooler.screen == _drawn(BLUE)
+    assert log()[-1].endswith("the cooler takes frames again") and eng._unshown is None
+    # Frames refused before the PC slept and after it woke are not one spell of it: counted from the later one
+    cooler.halt("other")
+    _show(eng, RED, steps=1)
+    _show(eng, BLUE, steps=1)
+    eng._unshown = eng._refused_last = eng._refused_last - 8 * 3600.0
+    eng._frozen_next = 0.0
+    eng._device_step(True)
+    assert seen() == "connected" and eng._refused_last - eng._unshown == 0.0
+    cooler.goes_on()
+
+
+def test_a_cooler_that_waits_for_its_card_time_after_time_is_not_restarted_for_ever(tmp_path, monkeypatch, cooler):
+    """A card that fails each time: the cooler is restarted RESTARTS times an hour, and then it is "frozen"."""
+    eng, seen, log = _watched(tmp_path, monkeypatch, cooler)
+    for n in range(engine.RESTARTS + 1):
+        eng._next_open = eng._frozen_next = 0.0
+        _show(eng, RED)
+        assert seen() == "connected" and cooler.screen == _drawn(RED), n
+        cooler.halt("card")
+        _show(eng, BLUE, steps=1)
+        _show(eng, RED, steps=2)
+        assert cooler.restarts == min(n + 1, engine.RESTARTS), n
+    assert seen() == "frozen" and eng._dev is not None
+    assert sum("was sent into its own restart" in line for line in log()) == engine.RESTARTS
+
+
+def test_only_a_cooler_in_its_wait_for_the_card_is_sent_into_its_restart(cooler):
+    """What the engine goes by (firmware.standstill) and what it does (firmware.restart), on the driver: the
+    one word is written only while the main code is found in the wait, looked for once more before."""
+    cooler.direct = 17
+    with device.Mystique() as m:
+        for how in (None, "other"):
+            if how:
+                cooler.halt(how)
+            waits, said = firmware.standstill(m, 17)
+            assert not waits and "says no error (0x00000000)" in said and "is not found in its wait for the card" in said
+            assert firmware.restart(m) is False
+        cooler.halt("card")
+        assert firmware.standstill(m, 9) is None                          # a patch that cannot be told to write
+        waits, said = firmware.standstill(m, 17)
+        assert waits and "an error, no data in time (0x00108000)" in said and "waits for a block from the card" in said
+        assert cooler.restarts == 0 and not [entry for entry in cooler.log if entry[1:2] == (device.CMD_POKE,)]
+        assert firmware.restart(m) is True and cooler.restarts == 1 and cooler.halted is None
+        assert firmware.restart(m) is False and cooler.restarts == 1      # ... and it is no longer there
+    with pytest.raises(ValueError):
+        with device.Mystique() as m:
+            m.peek(firmware.CARD_FLAGS - 0x10, 4)                         # the card's data register, 16 bytes before: never

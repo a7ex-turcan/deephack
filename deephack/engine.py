@@ -58,6 +58,11 @@ REDRAW_STILL = 10.0         # ... and a picture that may stay for hours this oft
                             # have loaded late and taken its place)
 BACK_PAUSE = 0.15           # on the sensor screen, when the image screen has to be left and entered again
 DRAW_STUCK = 2.0            # frames refused for this long: start over (see _draw)
+FROZEN_AFTER = 20.0         # ... and for this long, with each start over: the cooler's own program stands still
+FROZEN_GAP = 5.0            # (refusals further apart than this are not one spell: a PC that slept in between)
+FROZEN_EVERY = 60.0         # ... which is looked into this often, in seconds (see _frozen)
+RESTARTS = 3                # ... and the cooler restarted for it this many times an hour at most
+RESTART_TAKES = 2.0         # seconds after which a cooler that was restarted is opened again
 FLASH_SETTLE = 3.0          # after a firmware update the cooler is on the bus some seconds before it answers
 FLASH_ANSWER = 60.0         # ... and if it has not answered by then, the update is called failed
 STILL_SETTLE = 0.8          # after a stored picture was asked for, until the firmware has it up (and the last one freed)
@@ -174,7 +179,7 @@ class Engine(QThread):
                                                       # animation: (slot type, ms a frame), see _animation_slot)
         self._frame_digest: tuple[int, bytes] | None = None   # (frame seq, digest), computed once per frame
         self._dev: device.Mystique | None = None
-        self._dev_state = "missing" if use_device else "preview"   # connected | busy | missing | silent | preview
+        self._dev_state = "missing" if use_device else "preview"   # connected | busy | missing | silent | frozen | preview
         self._silent = 0                  # times in a row the cooler was opened and did not answer its first command
         self._rouse_next = 0.0            # when a cooler that goes on answering nothing is next tried to be woken
         self._log = log.Log(config.path.parent / log.NAME)     # what happened to the cooler, for the morning after
@@ -222,6 +227,10 @@ class Engine(QThread):
         self._drawn_at = 0.0
         self._draw_from = 0.0
         self._refused: float | None = None       # since when the cooler has taken no frame
+        self._unshown: float | None = None       # ... the same, each start over (DRAW_STUCK) left aside: see _frozen
+        self._refused_last = 0.0                 # ... and when it last refused one
+        self._frozen_next = 0.0
+        self._restarted: list[float] = []        # when the cooler was restarted for standing still
         self._jpegs: tuple[str | None, dict[int, bytes]] = (None, {})   # flipbook key, its frames as drawn
         self._last_state: dict | None = None
         self._placeholder_shown = None
@@ -485,7 +494,7 @@ class Engine(QThread):
                 self._flash_checked(now)
                 return
             self._silent = 0
-            self._draws, self._draw_wall = 0, None
+            self._draws, self._draw_wall, self._unshown = 0, None, None
             self._log.fresh()
             self._log.note(f"the cooler was opened: firmware {self._firmware['version']}, patch {patch}")
             self._flash_checked(now)
@@ -688,12 +697,20 @@ class Engine(QThread):
                 elif now - self._refused > DRAW_STUCK:
                     self._on_screen = None
                 self._again = DRAW_RETRY
+                if self._unshown is None or now - self._refused_last > FROZEN_GAP:
+                    self._unshown = now
+                elif now - self._unshown > FROZEN_AFTER:
+                    self._frozen(now)         # (the cooler may be let go of there)
+                self._refused_last = now
                 return False
             except device.NoPage:             # the cooler shows something else than our page now: that first
                 self._page = None
                 self._again = DRAW_RETRY
                 return False
-            self._drawn, self._drawn_at, self._veiled, self._refused = what, now, True, None
+            self._drawn, self._drawn_at, self._veiled, self._refused, self._unshown = what, now, True, None, None
+            if self._dev_state == "frozen":
+                self._dev_state = "connected"
+                self._log.note("the cooler takes frames again")
             self._draws, self._draw_wall = self._draws + 1, time.time()
             if at is None:
                 self._page = what             # a whole picture: the page a part would lie on
@@ -906,6 +923,50 @@ class Engine(QThread):
                 self._log.note("what the cooler knows of its last frame could not be read: " + _told(e))
         return woken
 
+    def _frozen(self, now: float) -> None:
+        """The cooler answers every command and has taken no frame for FROZEN_AFTER seconds, the start done
+        over and over in between (_draw): its own program stands still. Commands are answered from USB's
+        interrupt; a frame is shown, and each stored picture loaded, by the main code.
+
+        Seen on 28 Dec 2026: the stock firmware's read of its SD card waits for a block with no end once
+        the card's controller has said "no data in time" (firmware.standstill). DeepCool's own animation
+        stood on one frame for 17 hours, and deephack, once it had the cooler, drew to it for 23 minutes
+        with nothing said and nothing written down: the first frame had been taken, and every one after
+        it was "later". From that wait the cooler can be sent into its own restart (firmware.restart: one
+        word of its RAM), which is done here, RESTARTS times an hour at most: it took a second, and the
+        cooler is opened as after any other. A standstill that is not found to be that one, or that comes
+        back each time, is the state "frozen": the window says that the cooler's power is to be taken
+        away, and it ends when a frame is taken. What was found goes into the log each time it is looked
+        for, every FROZEN_EVERY seconds, a line that says the same left out and counted."""
+        if now < self._frozen_next:
+            return
+        self._frozen_next = now + FROZEN_EVERY
+        patch = self._firmware["patch"]
+        try:
+            found, last = firmware.standstill(self._dev, patch), firmware.last_frame(self._dev, patch)
+        except (usb.core.USBError, RuntimeError, ValueError) as e:
+            found, last = None, None
+            self._log.note("why the cooler takes no frame could not be read: " + _told(e), about="frozen")
+        else:
+            began = "" if last is None else (" since the one that began at " + time.strftime(
+                "%Y-%m-%d %H:%M:%S", time.localtime(time.time() - last[0])) + f" ({last[1]})")
+            self._log.note(f"the cooler answers and takes no frame{began}"
+                           + ("" if found is None else f": {found[1]}"), about="frozen")
+        recent = [at for at in self._restarted if now - at < 3600.0]
+        if found is not None and found[0] and len(recent) < RESTARTS:
+            try:
+                restarted = firmware.restart(self._dev)
+            except (usb.core.USBError, RuntimeError, ValueError) as e:
+                restarted = False
+                self._log.note("the cooler could not be sent into its restart: " + _told(e))
+            if restarted:
+                self._restarted = recent + [now]
+                self._log.note("the cooler was sent into its own restart, out of its wait for the card")
+                self._drop_device()
+                self._next_open, self._unshown = now + RESTART_TAKES, None
+                return
+        self._dev_state = "frozen"
+
     def _drop_device(self) -> None:
         if self._dev is not None:
             try:
@@ -1084,7 +1145,8 @@ class Engine(QThread):
             self.stateChanged.emit(state)
         if self._dev_state != self._noted_state:
             self._noted_state = self._dev_state
-            if self._dev_state != "connected":       # (that one is written when the cooler is opened)
+            if self._dev_state not in ("connected", "frozen"):      # (the one is written when the cooler is opened,
+                                                                    # the other with what was found: _frozen)
                 self._log.note({"silent": "the cooler is on USB and answers nothing", "busy": "another program holds the cooler",
                                 "missing": "no cooler that can be talked to"}.get(self._dev_state, self._dev_state))
 

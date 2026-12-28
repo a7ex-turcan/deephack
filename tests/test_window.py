@@ -640,6 +640,22 @@ def test_the_list_of_teams_goes_by_the_league_and_a_team_of_the_old_league_is_dr
     assert team.currentData() == "LIV" and team.count() == 21            # (picking a team resets nothing)
 
 
+def test_a_cooler_whose_screen_stands_still_is_told_with_what_helps(window):
+    """The engine's "frozen" (28 Dec 2026): the cooler answers and shows nothing. No cable is to be checked and
+    Windows can do nothing: the cooler's power is to be taken away, which no button does."""
+    frozen = dict(state(17), device="frozen")
+    window._on_state(frozen)
+    assert window._device_title.text() == "Cooler's screen stands still" and window._device_sub.text() == "It needs its power taken away"
+    text = window._banner_text.text()
+    assert window._banner.isVisible() and "power supply" in text and "device.log" in text and "restarts the cooler by itself" in text
+    assert not window._banner_button.isVisible()
+    assert window._caption.text() == "Preview only · the cooler's screen stands still"
+    window._on_state(dict(frozen, device="busy", deepcool_running=False))          # the other banners have their button
+    assert window._banner_button.isVisible() and window._banner_button.text() == "Retry"
+    window._on_state(dict(frozen, device="connected"))
+    assert not window._banner.isVisible()
+
+
 def test_a_cooler_that_answers_nothing_is_not_called_missing(window):
     """The engine's "silent" (issue #83): no cable is to be checked. What helps is said, and the button does
     it: Windows starts the cooler anew, which is not asked for twice while it goes on."""
